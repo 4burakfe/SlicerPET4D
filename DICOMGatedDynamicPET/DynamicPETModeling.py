@@ -49,6 +49,7 @@ if globals().get("__file__") and _MODULE_DIR not in sys.path:
 from DICOMGatedDynamicPETLib import colormaps, dynamicviews  # noqa: E402
 from DICOMGatedDynamicPETLib import kinetics as kin  # noqa: E402
 from DICOMGatedDynamicPETLib.tacplot import TacPlot  # noqa: E402
+from DICOMGatedDynamicPETLib.banner import addBanner  # noqa: E402
 from DynamicPETEditor import guardViewVolumes  # noqa: E402
 
 LAYOUT_ID = 7805
@@ -970,6 +971,7 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
+        addBanner(self)     # the PET4D banner at the top of the panel
         self.logic = DynamicPETModelingLogic()
         self.session = None
         self.analysis = None              # TACs of the segments (time zero applied)

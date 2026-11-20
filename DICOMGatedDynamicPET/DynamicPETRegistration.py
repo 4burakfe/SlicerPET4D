@@ -41,6 +41,7 @@ from DICOMGatedDynamicPETLib import colormaps, dynamicviews  # noqa: E402
 from DICOMGatedDynamicPETLib import registration as reg  # noqa: E402
 from DICOMGatedDynamicPETLib import resampling  # noqa: E402
 from DICOMGatedDynamicPETLib.hardendialog import hardenDialog  # noqa: E402
+from DICOMGatedDynamicPETLib.banner import addBanner  # noqa: E402
 from DynamicPETEditor import guardViewVolumes  # noqa: E402
 
 LAYOUT_ID = 7803                 # 2 x 3
@@ -1039,6 +1040,7 @@ class DynamicPETRegistrationWidget(ScriptedLoadableModuleWidget, VTKObservationM
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
+        addBanner(self)     # the PET4D banner at the top of the panel
         self.session = None
         self.logic = DynamicPETRegistrationLogic()
         self.result = None           # logic.register() result, pending until Harden

@@ -40,6 +40,7 @@ if globals().get("__file__") and _MODULE_DIR not in sys.path:
 
 from DICOMGatedDynamicPETLib import colormaps, dynamicviews, frameedit as fe, roicurves  # noqa: E402
 from DICOMGatedDynamicPETLib.timeline import FrameTimeline  # noqa: E402
+from DICOMGatedDynamicPETLib.banner import addBanner  # noqa: E402
 
 LAYOUT_ID = 7801
 PREFIX = "DynamicPET."
@@ -2283,6 +2284,7 @@ class DynamicPETEditorWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
+        addBanner(self)     # the PET4D banner at the top of the panel
         self.session = None
         self.logic = DynamicPETEditorLogic()
 

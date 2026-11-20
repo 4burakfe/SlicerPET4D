@@ -22,10 +22,13 @@ set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}Lib/hardendialog.py
   ${MODULE_NAME}Lib/kinetics.py
   ${MODULE_NAME}Lib/tacplot.py
+  ${MODULE_NAME}Lib/banner.py
   )
 
 set(MODULE_PYTHON_RESOURCES
   Resources/Icons/${MODULE_NAME}.png
+  Resources/Images/banner.jpg
+  Resources/Images/logo.png
   )
 
 slicerMacroBuildScriptedModule(

@@ -42,6 +42,7 @@ from DICOMGatedDynamicPETLib import registration, resampling  # noqa: E402
 from DICOMGatedDynamicPETLib.hardendialog import hardenDialog  # noqa: E402
 from DICOMGatedDynamicPETLib.motionplot import MotionPlot  # noqa: E402
 from DICOMGatedDynamicPETLib.timeline import FrameTimeline  # noqa: E402
+from DICOMGatedDynamicPETLib.banner import addBanner  # noqa: E402
 from DynamicPETEditor import guardViewVolumes  # noqa: E402
 
 LAYOUT_ID = 7802
@@ -1388,6 +1389,7 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
+        addBanner(self)     # the PET4D banner at the top of the panel
         self.session = None
         self.logic = DynamicPETMotionCorrectionLogic()
         self.activities = []

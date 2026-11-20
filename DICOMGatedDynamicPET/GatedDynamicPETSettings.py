@@ -26,6 +26,7 @@ if globals().get("__file__") and _MODULE_DIR not in sys.path:
 
 from DICOMGatedDynamicPETLib import petseries  # noqa: E402
 from DICOMGatedDynamicPETLib import settings as petsettings  # noqa: E402
+from DICOMGatedDynamicPETLib.banner import addBanner  # noqa: E402
 
 KIND_TITLES = ((petseries.STATIC, "Static PET"), (petseries.GATED, "Gated PET"), (petseries.DYNAMIC, "Dynamic PET"))
 
@@ -49,6 +50,7 @@ class GatedDynamicPETSettings(ScriptedLoadableModule):
 class GatedDynamicPETSettingsWidget(ScriptedLoadableModuleWidget):
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
+        addBanner(self)     # the PET4D banner at the top of the panel
         self._updating = False
 
         # SUV
