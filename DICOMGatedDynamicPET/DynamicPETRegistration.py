@@ -1,10 +1,11 @@
 """
 Dynamic PET to CT/MR Registration (3D Slicer module)
 
-Registers a dynamic PET series (as loaded by the DICOM Gated / Dynamic PET plugin) to a CT or MR with Slicer's
-BRAINSFit: one reference image of the series (the summed image by default, or a frame) is registered in up to three
-steps run one after the other (rigid, then affine, then B-spline by default; each step starts where the previous one
-ended, the first from the geometric centres), and the same transform moves every frame and the summed image.
+Registers a dynamic PET series (as loaded by the DICOM Gated / Dynamic PET plugin) to a CT or MR: one reference image
+of the series (the summed image by default, or a frame) is registered and the same transform moves every frame and the
+summed image. Default: the iterative multi-resolution engine (sitkreg), rigid only (the patient's own CT/MR; affine
+and deformable passes can be turned on). Or Slicer's BRAINSFit in up to two steps run one after the other (rigid,
+affine or B-spline; each step starts where the previous one ended, the first from the geometric centres).
 
 Layout:
     2 rows (axial on top, coronal below) x 3 columns: PET alone (left), PET over the CT/MR (fusion, middle), CT/MR
@@ -69,14 +70,16 @@ class DynamicPETRegistration(ScriptedLoadableModule):
         parent.dependencies = []
         parent.contributors = ["Burak Demir"]
         parent.helpText = (
-            "Registers a dynamic PET series to a CT or MR with BRAINSFit. Pick the dynamic sequence, the reference "
-            "image (the summed image by default, or a frame) and the CT/MR; the reference is registered in up to "
-            "three steps (rigid, affine, B-spline by default) and the same transform moves every frame and the "
+            "Registers a dynamic PET series to a CT or MR with the iterative multi-resolution engine (default: "
+            "rigid) or BRAINSFit. Pick the dynamic sequence, the reference image (the summed image by default, or a "
+            "frame) and the CT/MR; the reference is registered and the same transform moves every frame and the "
             "summed image. Check the result in the PET / fusion / CT-MR views and the checkerboard, correct it "
             "by hand if needed, then Harden (overwrite the series or save a new one).")
-        parent.acknowledgementText = ("Part of the PET4D extension. Registration by BRAINSFit "
-                                      "(Johnson HJ et al., BRAINSFit: Mutual Information Rigid Registrations of "
-                                      "Whole-Brain 3D Images, Using the Insight Toolkit, Insight Journal 2007).")
+        parent.acknowledgementText = ("Part of the PET4D extension. Iterative engine: SimpleITK (Lowekamp BC et al., "
+                                      "Front Neuroinform 2013), Mattes mutual information (Mattes D et al., IEEE TMI "
+                                      "2003). BRAINSFit (Johnson HJ et al., BRAINSFit: Mutual Information Rigid "
+                                      "Registrations of Whole-Brain 3D Images, Using the Insight Toolkit, Insight "
+                                      "Journal 2007).")
 
 
 # ---------------------------------------------------------------------------
@@ -235,8 +238,9 @@ class DynamicPETRegistrationLogic(ScriptedLoadableModuleLogic):
         samplingPercentage, bsplineGrid    BRAINSFit details
         workingVoxelMm       voxel size of the CT/MR copy the resampled steps register to (0: the PET voxel size; a
                              CT/MR that is not finer is used as it is), see workingFixed()
-        engine               reg.ENGINE_BRAINSFIT (the steps above) or reg.ENGINE_ITERATIVE (registerIterative: the
-                             multi-resolution engine of EasyReg, a rigid / affine stage then iterative B-spline passes)
+        engine               reg.ENGINE_ITERATIVE (default; registerIterative: the multi-resolution engine of EasyReg,
+                             a rigid / affine stage then optional iterative B-spline passes) or reg.ENGINE_BRAINSFIT
+                             (the steps above)
         iterativeLinear, iterativeDeformable, iterativeGridMm, iterativeSpacingMm, iterativeQuality
                              the iterative engine's linear stage, deformable passes on / off, control-point spacing of
                              the last pass, final working resolution (mm) and quality (sitkreg.QUALITY_SAMPLES)
@@ -1095,11 +1099,13 @@ class DynamicPETRegistrationWidget(ScriptedLoadableModuleWidget, VTKObservationM
             self.engineCombo.addItem(title, key)
         self.engineCombo.setCurrentIndex(self.engineCombo.findData(reg.DEFAULT_ENGINE))
         self.engineCombo.toolTip = (
-            "BRAINSFit: the steps below, at the CT/MR resolution (a B-spline on a fine MR can take many GB). "
-            "Iterative multi-resolution (as in EasyReg): a rigid (or affine) stage, then B-spline passes from coarse "
-            "to fine control points, each kept only when it improves the match, on a working grid of a few mm: "
-            "little memory.")
+            "Iterative multi-resolution (default, as in EasyReg): a rigid (or affine) stage, then optional B-spline "
+            "passes from coarse to fine control points, each kept only when it improves the match, on a working grid "
+            "of a few mm: little memory. Rigid only by default: the PET and the CT/MR are the same patient. "
+            "BRAINSFit: the steps below, at the CT/MR resolution (a B-spline on a fine MR can take many GB).")
         settingsForm.addRow("Method:", self.engineCombo)
+        self.settingsForm = settingsForm
+        self.rigidOnly = None       # setRigidOnly(True): the values it replaced
         self.brainsfitBox = qt.QWidget()
         brainsForm = qt.QFormLayout(self.brainsfitBox)
         brainsForm.setContentsMargins(0, 0, 0, 0)
@@ -1191,7 +1197,8 @@ class DynamicPETRegistrationWidget(ScriptedLoadableModuleWidget, VTKObservationM
         row = qt.QHBoxLayout()
         self.revertButton = dynamicviews.colorButton(qt.QPushButton("Revert changes"), "revert")
         self.revertButton.toolTip = ("Before hardening: drop the registration and the manual correction. After "
-                                     "hardening: put the overwritten series back, or remove the new one.")
+                                     "Save separately: remove the new series. Overwrite cannot be undone (no copy "
+                                     "is kept in memory).")
         self.hardenButton = dynamicviews.colorButton(qt.QPushButton("Harden"), "harden")
         self.hardenButton.toolTip = ("Resample every frame and the summed image onto the CT/MR field of view: "
                                      "overwrite the series or save a new one")
@@ -1336,6 +1343,39 @@ class DynamicPETRegistrationWidget(ScriptedLoadableModuleWidget, VTKObservationM
 
     def engine(self):
         return self.engineCombo.itemData(self.engineCombo.currentIndex) or reg.DEFAULT_ENGINE
+
+    @staticmethod
+    def _setRowVisible(widget, visible):
+        """Show / hide a form row (the field and its label)."""
+        widget.visible = visible
+        try:
+            label = widget.parentWidget().layout().labelForField(widget)
+            if label is not None:
+                label.visible = visible
+        except Exception:       # noqa: BLE001 - not in a form layout
+            pass
+
+    def setRigidOnly(self, on):
+        """Iterative linear only (e.g. inside the Dynamic Neuro workflow: the patient's own CT/MR): the engine,
+        deformable and grid rows are hidden and set to iterative / no deformable; the linear stage is set to rigid and
+        stays shown (affine can be picked). Off puts the rows and the values it replaced back."""
+        widgets = self.iterativeWidgets
+        rows = (self.engineCombo, widgets["deformable"], widgets["grid"])
+        if on:
+            if self.rigidOnly is None:
+                self.rigidOnly = {"engine": self.engineCombo.currentIndex,
+                                  "linear": widgets["linear"].currentIndex,
+                                  "deformable": widgets["deformable"].checked}
+            self.engineCombo.setCurrentIndex(self.engineCombo.findData(reg.ENGINE_ITERATIVE))
+            widgets["linear"].setCurrentIndex(widgets["linear"].findData("Rigid"))
+            widgets["deformable"].checked = False
+        elif self.rigidOnly is not None:
+            self.engineCombo.setCurrentIndex(self.rigidOnly["engine"])
+            widgets["linear"].setCurrentIndex(self.rigidOnly["linear"])
+            widgets["deformable"].checked = self.rigidOnly["deformable"]
+            self.rigidOnly = None
+        for widget in rows:
+            self._setRowVisible(widget, not on)
 
     def onEngineChanged(self, *args):
         iterative = self.engine() == reg.ENGINE_ITERATIVE
@@ -1617,6 +1657,16 @@ class DynamicPETRegistrationWidget(ScriptedLoadableModuleWidget, VTKObservationM
             self._updateTransformText()
             self._updateButtons()
 
+    def releaseUndo(self):
+        """Forget the Revert record of the last Harden (Save separately: removing the new series). Called when a later
+        step (e.g. the Neuro workflow's normalization) changed the series, where Revert would mix the two. True when
+        there was one."""
+        if self.undo is None:
+            return False
+        self.undo = None
+        self._updateButtons()
+        return True
+
     def _updateButtons(self):
         if not hasattr(self, "hardenButton"):
             return
@@ -1727,8 +1777,9 @@ class DynamicPETRegistrationWidget(ScriptedLoadableModuleWidget, VTKObservationM
                 + (f" and the summed image '{summed.GetName()}'" if summed is not None else "")
                 + f" through the registration onto the field of view of '{fixed.GetName()}', grown to the PET's "
                 "where the PET is larger (not with the CT/MR grid option).\n\n"
-                "Overwrite replaces the series (Revert changes puts it back until you pick another series or close "
-                "the scene). Save separately makes a new series next to it. Save the scene to keep the result.")
+                "Overwrite replaces the series and cannot be undone: the frames as they were are not kept in memory "
+                "(load the series again to start over). Save separately makes a new series next to it (Revert "
+                "changes removes it). Save the scene to keep the result.")
         choice = hardenDialog("Harden registration", text, reg.OUTPUT_GRIDS, petSpacing,
                               [("Overwrite", reg.OVERWRITE), ("Save separately", reg.SAVE_SEPARATELY)],
                               slicer.util.mainWindow())
@@ -1762,7 +1813,8 @@ class DynamicPETRegistrationWidget(ScriptedLoadableModuleWidget, VTKObservationM
             self.onSequenceChanged(sequence)
         if 0 <= referenceIndex < self.referenceCombo.count:
             self.referenceCombo.setCurrentIndex(referenceIndex)
-        self.undo, self.hardened = undo, True
+        # Overwrite cannot be undone: the frames as they were are dropped (a whole copy of the series in memory)
+        self.undo, self.hardened = (None if choice["action"] == reg.OVERWRITE else undo), True
         self.transformLabel.text = (description + "\n" + (
             f"Overwrote '{sequence.GetName()}'" if choice["action"] == reg.OVERWRITE else
             f"Saved as '{newSequence.GetName()}'" + (f" and '{newSummed.GetName()}'" if newSummed else ""))

@@ -8,6 +8,9 @@ DICOMGatedDynamicPET/ (edited in the Gated / Dynamic PET Settings module, read b
     SummedWeighting         duration | counts  how the frames of a dynamic series are summed: by their durations
                                              (time average, default) or by the counts of a static acquisition
                                              over the same time (simulated static scan)
+    CompressSequences       true | false     gzip the volume sequences when the scene is saved (default false:
+                                             a dynamic series of a few GB saves in seconds instead of minutes,
+                                             the files are about 2-3 times larger)
 """
 
 import qt
@@ -24,6 +27,7 @@ DEFAULTS = {
     f"SummedVolume/{petseries.GATED}": True,
     f"SummedVolume/{petseries.DYNAMIC}": True,
     "SummedWeighting": petseries.SUM_DURATION,
+    "CompressSequences": False,
 }
 
 
@@ -67,3 +71,32 @@ def summedWeighting():
     """petseries.SUM_DURATION or SUM_COUNTS: how the frames of a dynamic series are summed."""
     value = str(_value("SummedWeighting")).strip().lower()
     return value if value in petseries.SUM_WEIGHTINGS else DEFAULTS["SummedWeighting"]
+
+
+def compressSequences():
+    """Whether the volume sequences are gzip compressed when the scene is saved."""
+    value = _value("CompressSequences")
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
+
+
+def applySequenceCompression():
+    """Compression of the volume sequences saved from the scene, by the setting: the default storage node of the
+    scene (sequences saved for the first time) and the storage nodes already there (sequences loaded from files).
+    Writing a dynamic series of a few GB with gzip takes minutes; without it seconds. The Save dialog of Slicer can
+    still change it per file (its Compress box)."""
+    try:
+        import slicer
+        storageClass = getattr(slicer, "vtkMRMLVolumeSequenceStorageNode", None)
+        if storageClass is None or slicer.mrmlScene is None:
+            return
+        compress = 1 if compressSequences() else 0
+        default = storageClass()
+        default.SetUseCompression(compress)
+        slicer.mrmlScene.AddDefaultNode(default)
+        for node in slicer.util.getNodesByClass("vtkMRMLVolumeSequenceStorageNode"):
+            node.SetUseCompression(compress)
+    except Exception:       # noqa: BLE001 - saving still works, compressed as Slicer does by default
+        import logging
+        logging.warning("PET4D: could not set the compression of the saved sequences", exc_info=True)

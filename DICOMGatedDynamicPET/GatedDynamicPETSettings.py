@@ -11,6 +11,8 @@ Defaults of the DICOM Gated / Dynamic PET plugin, kept in the Slicer application
                         series (default on)
     count weighting     sum the dynamic frames as a static acquisition over the same time would count them
                         (early frames weigh more) instead of by their durations (default off)
+    compression         gzip the gated / dynamic series (volume sequences) when the scene is saved (default off:
+                        saving a dynamic series takes seconds instead of minutes; the files are larger)
 Changes apply to series examined in the DICOM browser after the change.
 """
 
@@ -102,11 +104,24 @@ class GatedDynamicPETSettingsWidget(ScriptedLoadableModuleWidget):
         summedForm.addRow(self.countWeightCheck)
         self.layout.addWidget(summedBox)
 
+        # Saving
+        savingBox = qt.QGroupBox("Saving")
+        savingForm = qt.QFormLayout(savingBox)
+        self.compressCheck = qt.QCheckBox("Compress the gated / dynamic series (gzip) when saving")
+        self.compressCheck.toolTip = (
+            "Off (default): the series (.seq.nrrd) are written as they are, a dynamic series of a few GB in seconds; "
+            "the files are about 2-3 times larger. On: gzip compressed, smaller files but saving takes minutes. "
+            "Applies to every volume sequence of the scene; the Save dialog can still change it per file (its "
+            "Compress box).")
+        savingForm.addRow(self.compressCheck)
+        self.layout.addWidget(savingBox)
+
         self.resetButton = qt.QPushButton("Restore defaults")
         self.resetButton.toolTip = ("SUVbw; SUV first for static and gated, Bq/ml first for dynamic; summed volumes "
-                                    "on, weighted by duration.")
+                                    "on, weighted by duration; series saved without compression.")
         self.layout.addWidget(self.resetButton)
-        note = qt.QLabel("Changes are saved at once and apply to series examined in the DICOM browser afterwards.")
+        note = qt.QLabel("Changes are saved at once and apply to series examined in the DICOM browser afterwards (the "
+                         "compression: to the next save).")
         note.wordWrap = True
         self.layout.addWidget(note)
         self.layout.addStretch(1)
@@ -117,6 +132,7 @@ class GatedDynamicPETSettingsWidget(ScriptedLoadableModuleWidget):
         for check in self.summedChecks.values():
             check.connect("toggled(bool)", self.onChanged)
         self.countWeightCheck.connect("toggled(bool)", self.onChanged)
+        self.compressCheck.connect("toggled(bool)", self.onChanged)
         self.resetButton.connect("clicked()", self.onReset)
         self.updateFromSettings()
 
@@ -129,6 +145,7 @@ class GatedDynamicPETSettingsWidget(ScriptedLoadableModuleWidget):
             for kind, check in self.summedChecks.items():
                 check.checked = petsettings.summedVolume(kind)
             self.countWeightCheck.checked = petsettings.summedWeighting() == petseries.SUM_COUNTS
+            self.compressCheck.checked = petsettings.compressSequences()
         finally:
             self._updating = False
 
@@ -142,10 +159,13 @@ class GatedDynamicPETSettingsWidget(ScriptedLoadableModuleWidget):
             petsettings.setValue(f"SummedVolume/{kind}", bool(check.checked))
         petsettings.setValue("SummedWeighting", petseries.SUM_COUNTS if self.countWeightCheck.checked
                              else petseries.SUM_DURATION)
+        petsettings.setValue("CompressSequences", bool(self.compressCheck.checked))
+        petsettings.applySequenceCompression()
 
     def onReset(self):
         petsettings.resetDefaults()
         self.updateFromSettings()
+        petsettings.applySequenceCompression()
 
 
 class GatedDynamicPETSettingsTest(ScriptedLoadableModuleTest):
@@ -161,6 +181,9 @@ class GatedDynamicPETSettingsTest(ScriptedLoadableModuleTest):
             self.assertEqual(petsettings.preferredUnits(petseries.GATED), petsettings.SUV)
             self.assertTrue(petsettings.summedVolume(petseries.GATED))
             self.assertEqual(petsettings.summedWeighting(), petseries.SUM_DURATION)
+            self.assertFalse(petsettings.compressSequences())
+            petsettings.setValue("CompressSequences", True)
+            self.assertTrue(petsettings.compressSequences())
             petsettings.setValue("SummedWeighting", petseries.SUM_COUNTS)
             self.assertEqual(petsettings.summedWeighting(), petseries.SUM_COUNTS)
             petsettings.setValue("SUVMethod", "lbm")

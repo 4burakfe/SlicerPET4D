@@ -28,6 +28,7 @@ without the widget, e.g. from another module or the Python console:
     maps = logic.parametricMaps(analysis, "SRTM", referenceId="Cerebellum")     # {name: volume node}
 """
 
+import json
 import logging
 import math
 import os
@@ -76,6 +77,9 @@ INPUT_SEGMENT, INPUT_FILE = "segment", "file"
 # the striatum with [18F]fallypride) a percentage of the maximum also drops the low-uptake cortex
 DEFAULT_MAP_THRESHOLD = 0.0
 MAP_CHUNK = 200000              # voxels per step of the parametric maps
+# the last fit kept in the parameter node (saved with the scene): its settings (JSON), series, segmentation, tables and
+# shown map; a loaded scene fits again with them (the curves, the results and the plot back, the tables in place)
+FIT_STATE_PARAMETER = KM_PREFIX + "Fit"
 
 
 class DynamicPETModeling(ScriptedLoadableModule):
@@ -88,11 +92,12 @@ class DynamicPETModeling(ScriptedLoadableModule):
         parent.helpText = (
             "Kinetic modelling of a dynamic PET series on the segments of a segmentation: 1TC, 2TC (reversible or "
             "irreversible), Patlak and Logan with a plasma input (image-derived blood pool segment or a plasma curve "
-            "file), and SRTM, Logan (reference) and SUVR with a reference region. Preview fits the target segment, "
+            "file), and SRTM, SRTM2 (the reference's k2' fixed), Logan (reference) and SUVR with a reference region. Preview fits the target segment, "
             "Fit all segments fills the results table; export the results and the curves as CSV, or make voxel-wise "
             "parametric maps. The functions can be called from Python through DynamicPETModelingLogic.")
         parent.acknowledgementText = (
-            "Part of the PET4D extension. SRTM: Lammertsma AA, Hume SP, NeuroImage 1996; basis "
+            "Part of the PET4D extension. SRTM: Lammertsma AA, Hume SP, NeuroImage 1996; SRTM2: Wu Y, Carson RE, J "
+            "Cereb Blood Flow Metab 2002; basis "
             "functions: Gunn RN et al., NeuroImage 1997; Patlak CS et al., J Cereb Blood Flow Metab 1983; Logan J et "
             "al., J Cereb Blood Flow Metab 1990 and 1996.")
 
@@ -111,12 +116,14 @@ class Analysis:
         timeZeroS                    time zero on that axis; frames: kinetics.Frames relative to it
         units                        units of the frames (Bq/ml, SUVbw, ...)
         segments                     {segment ID: {"name", "color" ('#rrggbb'), "values" (frame means), "voxels"}}
+        indexes                      {segment ID: flat voxel indexes on the grid of the first frame} or None
     """
 
-    def __init__(self, sequence, segmentation, intervals, timeZeroS, frames, units, segments):
+    def __init__(self, sequence, segmentation, intervals, timeZeroS, frames, units, segments, indexes=None):
         self.sequence, self.segmentation = sequence, segmentation
         self.intervals, self.timeZeroS, self.frames = intervals, timeZeroS, frames
         self.units, self.segments = units, segments
+        self.indexes = indexes
 
     def curve(self, segmentId):
         try:
@@ -130,7 +137,10 @@ class Analysis:
 
 class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
     """Kinetic modelling of the segments of a dynamic series. Options of the fits are those of
-    kinetics.defaultOptions (weighting, parameters, tStar, autoTStar, maxError, k2ref, window)."""
+    kinetics.defaultOptions (weighting, parameters, tStar, autoTStar, maxError, k2ref, window). SRTM2 without a
+    k2ref takes the median k2' of the segments' SRTM fits (srtm2K2ref; lastK2ref keeps the value used)."""
+
+    lastK2ref = None        # (k2', number of SRTM fits it came from) of the last SRTM2 with an automatic k2'
 
     # --- series --------------------------------------------------------------------------------
     @staticmethod
@@ -239,6 +249,7 @@ class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
         it: CurvesStopped (curves missing their last frames are not returned)."""
         count = sequence.GetNumberOfDataNodes()
         segmentIds = list(segmentIds or self.segmentIds(segmentation))
+        self.lastIndexes = None         # the segments on the first frame's grid (the summed image's: mouse names)
         curves = {s: np.full(count, np.nan) for s in segmentIds}
         voxels = {s: 0 for s in segmentIds}
         cache = {}
@@ -251,6 +262,8 @@ class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
                     cache[key] = self.segmentIndexes(segmentation, helper, segmentIds)
                 finally:
                     slicer.mrmlScene.RemoveNode(helper)
+                if f == 0:
+                    self.lastIndexes = cache[key]
             flat = slicer.util.arrayFromVolume(node).ravel()
             for segmentId, indexes in cache[key].items():
                 if indexes.size:
@@ -271,21 +284,23 @@ class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
         intervals = self.intervals(sequence)
         zero = self.timeZeroS(intervals, timeZero, injectionOffsetS)
         frames = kin.Frames.fromIntervals(intervals, zero)
-        voxels = {}
+        voxels, indexes = {}, None
         if curves is None:
             curves, voxels = self.segmentCurves(sequence, segmentation, segmentIds, progress)
+            indexes = self.lastIndexes
         segments = {}
         for segmentId, name, color in self.segmentInfo(segmentation):
             if segmentId in curves:
                 segments[segmentId] = {"name": name, "color": color, "values": np.asarray(curves[segmentId]),
                                        "voxels": voxels.get(segmentId)}
-        return Analysis(sequence, segmentation, intervals, zero, frames, self.units(sequence), segments)
+        return Analysis(sequence, segmentation, intervals, zero, frames, self.units(sequence), segments, indexes)
 
     def withTimeZero(self, analysis, timeZero=TIME_FIRST_FRAME, injectionOffsetS=0.0):
         """The same analysis with another time zero (the TACs are kept)."""
         zero = self.timeZeroS(analysis.intervals, timeZero, injectionOffsetS)
         return Analysis(analysis.sequence, analysis.segmentation, analysis.intervals, zero,
-                        kin.Frames.fromIntervals(analysis.intervals, zero), analysis.units, analysis.segments)
+                        kin.Frames.fromIntervals(analysis.intervals, zero), analysis.units, analysis.segments,
+                        analysis.indexes)
 
     # --- inputs --------------------------------------------------------------------------------
     @staticmethod
@@ -319,8 +334,39 @@ class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
         return None, segment, None
 
     # --- fits ----------------------------------------------------------------------------------
+    def srtm2K2ref(self, analysis, referenceId, options=None, segmentIds=None):
+        """(k2', count): the reference's k2' for SRTM2, the median (weighted by the voxels) of the SRTM fits of the
+        segments (but the reference) that fit well and are not at a bound (kinetics.srtm2K2ref). Raises when no
+        fit qualifies."""
+        opts = dict(options or {})
+        opts["parameters"] = None
+        opts["k2ref"] = None
+        key = (id(analysis), referenceId, opts.get("weighting"), tuple(segmentIds or ()))
+        cached = getattr(self, "_k2refCache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        results = self.fitSegments(analysis, "SRTM", referenceId, opts, segmentIds=segmentIds, autoK2ref=False)
+        ids = list(results)
+        voxels = [float(analysis.segments.get(s, {}).get("voxels") or 1) for s in ids]
+        value, used = kin.srtm2K2ref([results[s] for s in ids], voxels, withCount=True)
+        if value is None:
+            raise ValueError("No segment has a good SRTM fit to take the reference's k2' from: give k2' by hand")
+        self._k2refCache = (key, (value, used))
+        return value, used
+
+    def _withK2ref(self, analysis, modelKey, referenceId, options):
+        """The options, for SRTM2 without k2ref with the automatic k2' (srtm2K2ref)."""
+        if modelKey != "SRTM2" or (options or {}).get("k2ref"):
+            return options
+        value, used = self.srtm2K2ref(analysis, referenceId, options)
+        self.lastK2ref = (value, used)
+        opts = dict(options or {})
+        opts["k2ref"] = value
+        return opts
+
     def fitSegment(self, analysis, modelKey, targetId, referenceId=None, options=None, plasma=None):
         """kinetics.fit of one segment (see kinetics.fit for the result)."""
+        options = self._withK2ref(analysis, modelKey, referenceId, options)
         inputFunction, reference, blood = self.inputs(analysis, modelKey, referenceId, plasma)
         tissue = analysis.curve(targetId)
         if not np.any(np.isfinite(tissue)):
@@ -328,9 +374,11 @@ class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
         return kin.fit(modelKey, analysis.frames, tissue, inputFunction, reference, blood, options)
 
     def fitSegments(self, analysis, modelKey, referenceId=None, options=None, plasma=None, segmentIds=None,
-                    progress=None):
+                    progress=None, autoK2ref=True):
         """{segment ID: result} of every segment (but the reference) or of segmentIds; a segment that cannot be
         fitted gets {"error": text}."""
+        if autoK2ref:
+            options = self._withK2ref(analysis, modelKey, referenceId, options)
         inputFunction, reference, blood = self.inputs(analysis, modelKey, referenceId, plasma)
         ids = [s for s in (segmentIds or analysis.segments) if s != referenceId]
         results = {}
@@ -354,11 +402,36 @@ class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
     def resultRows(analysis, results):
         return [(analysis.name(s), r, (analysis.segments.get(s, {}).get("voxels") or "",)) for s, r in results.items()]
 
+    @staticmethod
+    def tableBaseName(sequence):
+        """Short name of a series' tables: the volume part of the sequence name ('dynamic Bq/ml'), without the series
+        (case) name in front of it, so the saved file names stay short (Slicer cuts names over 50 characters and adds
+        a code)."""
+        name = sequence.GetName() if sequence is not None else ""
+        index = name.find(" dynamic ")
+        return name[index + 1:] if index >= 0 else name
+
+    @staticmethod
+    def seriesTable(sequence, name):
+        """The table node named name made for this series, else None (a table of another series with the same short
+        name is not it)."""
+        for node in slicer.util.getNodesByClass("vtkMRMLTableNode"):
+            if node.GetName() == name and node.GetAttribute(KM_PREFIX + "Sequence") == sequence.GetID():
+                return node
+        return None
+
+    @staticmethod
+    def _newTable(name):
+        scene = slicer.mrmlScene
+        return scene.AddNewNodeByClass("vtkMRMLTableNode",
+                                       scene.GenerateUniqueName(name) if scene.GetFirstNodeByName(name) else name)
+
     def resultsTable(self, analysis, results, modelKey, name=None, tableNode=None):
-        """A table node of the results (one row per segment): region, voxels, the model's values, the fit metrics."""
-        name = name or f"{analysis.sequence.GetName()} {modelKey} results"
+        """A table node of the results (one row per segment): region, voxels, the model's values, the fit metrics.
+        Named '<volume> <model>' ('dynamic Bq/ml SRTM2') by default."""
+        name = name or f"{self.tableBaseName(analysis.sequence)} {modelKey}"
         if tableNode is None:
-            tableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", name)
+            tableNode = self._newTable(name)
         table = tableNode.GetTable()
         table.Initialize()
         columns = kin.resultColumns(modelKey)
@@ -384,6 +457,34 @@ class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
         tableNode.SetAttribute(KM_PREFIX + "Model", modelKey)
         tableNode.SetAttribute(KM_PREFIX + "Sequence", analysis.sequence.GetID())
         tableNode.SetAttribute(KM_PREFIX + "TimeZeroS", f"{analysis.timeZeroS:.6g}")
+        tableNode.Modified()
+        return tableNode
+
+    def tacTable(self, analysis, results=None, modelKey=None, name=None, tableNode=None):
+        """A table node of the TACs (one row per frame): start, end, middle (min from time zero), every segment's
+        mean and, with results, the fitted curves (saved with the scene, as the CSV export's _TACs.csv)."""
+        name = name or f"{self.tableBaseName(analysis.sequence)} {modelKey + ' ' if modelKey else ''}TACs"
+        if tableNode is None:
+            tableNode = self._newTable(name)
+        table = tableNode.GetTable()
+        table.Initialize()
+        frames = analysis.frames
+        suffix = f" ({analysis.units})" if analysis.units else ""
+        columns = [("Start (min)", frames.rawStart), ("End (min)", frames.rawEnd), ("Mid (min)", frames.mid)]
+        columns += [(seg["name"] + suffix, seg["values"]) for seg in analysis.segments.values()]
+        for segmentId, result in (results or {}).items():
+            if result.get("fitted") is not None:
+                columns.append((f"{analysis.name(segmentId)} fit ({modelKey}){suffix}", result["fitted"]))
+        for title, values in columns:
+            array = vtk.vtkDoubleArray()
+            array.SetName(title)
+            for value in values:
+                array.InsertNextValue(float(value))
+            table.AddColumn(array)
+        tableNode.SetAttribute(KM_PREFIX + "Sequence", analysis.sequence.GetID())
+        tableNode.SetAttribute(KM_PREFIX + "TimeZeroS", f"{analysis.timeZeroS:.6g}")
+        if modelKey:
+            tableNode.SetAttribute(KM_PREFIX + "Model", modelKey)
         tableNode.Modified()
         return tableNode
 
@@ -445,12 +546,16 @@ class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
 
     def parametricMaps(self, analysis, modelKey, referenceId=None, options=None, plasma=None,
                        thresholdPercent=DEFAULT_MAP_THRESHOLD, insideSegments=False, progress=None, names=None,
-                       brainMask=None):
+                       brainMask=None, settings=None):
         """Voxel-wise maps of a model (kinetics.VOXEL_MAPS) as new volumes on the grid of the first frame:
         {map name: volume node}. Every frame must have the grid of the first one. brainMask: voxels outside it
-        are 0 (see mapMask)."""
+        are 0 (see mapMask). settings: the panel's fit settings (fitState), kept on the maps as JSON
+        (DynamicPET.Modeling.FitState, with the mask settings and the t* used) so that another module can tell
+        which settings made them (the Neuro workflow's Compare step); the segmentation and the reference's k2' used
+        are kept too."""
         if modelKey not in kin.VOXEL_MAPS:
             raise ValueError(f"{kin.model(modelKey).title} has no voxel-wise version")
+        options = self._withK2ref(analysis, modelKey, referenceId, options)
         sequence = analysis.sequence
         first = sequence.GetNthDataNode(0)
         key = self._geometryKey(first)
@@ -488,6 +593,16 @@ class DynamicPETModelingLogic(ScriptedLoadableModuleLogic):
             opts = options or {}
             if kin.model(modelKey).method == "graphical":
                 node.SetAttribute(KM_PREFIX + "TStarMin", f"{float(opts.get('tStar', kin.DEFAULT_TSTAR_MIN)):g}")
+            if opts.get("k2ref"):
+                node.SetAttribute(KM_PREFIX + "K2ref", f"{float(opts['k2ref']):.6g}")
+            if analysis.segmentation is not None:
+                node.SetAttribute(KM_PREFIX + "Segmentation", analysis.segmentation.GetID())
+            if settings is not None:
+                state = dict(settings, mapThreshold=float(thresholdPercent), inside=bool(insideSegments),
+                             brainMask=brainMask is not None, clip=bool(opts.get("clipNegative", True)))
+                if kin.model(modelKey).method == "graphical":
+                    state["tStar"], state["autoTStar"] = float(opts.get("tStar", kin.DEFAULT_TSTAR_MIN)), False
+                node.SetAttribute(KM_PREFIX + "FitState", json.dumps(state))
             node.CreateDefaultDisplayNodes()
             display = node.GetDisplayNode()
             display.SetAndObserveColorNodeID(colormaps.colorNodeForLabel(MAP_COLORMAP).GetID())
@@ -538,7 +653,11 @@ class ModelingSession:
         self.tacRadio = None
         self.onRowClicked = None
         self.segmentation = None
-        self.segmentState = None        # (display node, view IDs, {segment ID: visible}, fill opacity) to restore
+        self.segmentState = None        # (display node, view IDs, {segment ID: visible}, fill opacity, visibility)
+        self.segmentsVisible = True
+        self.hoverText = None           # callback(ras) -> text named at the mouse in the large view
+        self.hoverActor = None          # (slice view, renderer, text actor) at the bottom of the large view
+        self.hoverObserver = None       # (crosshair node, tag)
         self.uppers = []
         self.marker = None              # (crosshair node, its mode, its thickness) while the marker is shown
         self._markerClick = 0
@@ -557,6 +676,7 @@ class ModelingSession:
 
     def close(self):
         self._removeMarker()
+        self._stopHover()
         self.setSegmentation(None)
         for node, tag in self.observers:
             node.RemoveObserver(tag)
@@ -697,6 +817,74 @@ class ModelingSession:
         finally:
             self._link(True)
         self._updateOverlays()
+        self._startHover()
+
+    # --- the segment (and its values) at the mouse in the large view ----------------------------------------
+    def _startHover(self):
+        main = self._widget(MAIN_VIEW)
+        crosshair = slicer.mrmlScene.GetFirstNodeByClass("vtkMRMLCrosshairNode")
+        if main is None or crosshair is None or self.hoverObserver is not None:
+            return
+        sliceView = main.sliceView()
+        renderer = sliceView.renderWindow().GetRenderers().GetFirstRenderer()
+        actor = vtk.vtkTextActor()
+        prop = actor.GetTextProperty()
+        prop.SetFontSize(13)
+        prop.SetColor(1.0, 1.0, 0.6)
+        prop.SetShadow(True)
+        prop.SetJustificationToLeft()
+        prop.SetVerticalJustificationToBottom()
+        actor.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+        actor.GetPositionCoordinate().SetValue(0.03, 0.08)
+        renderer.AddActor2D(actor)
+        self.hoverActor = (sliceView, renderer, actor)
+        tag = crosshair.AddObserver(slicer.vtkMRMLCrosshairNode.CursorPositionModifiedEvent, self._onCursorMoved)
+        self.hoverObserver = (crosshair, tag)
+
+    def _stopHover(self):
+        if self.hoverObserver is not None:
+            crosshair, tag = self.hoverObserver
+            crosshair.RemoveObserver(tag)
+            self.hoverObserver = None
+        if self.hoverActor is not None:
+            sliceView, renderer, actor = self.hoverActor
+            renderer.RemoveActor2D(actor)
+            sliceView.scheduleRender()
+            self.hoverActor = None
+
+    def _setHover(self, text):
+        if self.hoverActor is None:
+            return
+        sliceView, _, actor = self.hoverActor
+        if (actor.GetInput() or "") != text:
+            actor.SetInput(text)
+            sliceView.scheduleRender()
+
+    def _onCursorMoved(self, crosshair, event=None):
+        try:
+            xyz = [0.0, 0.0, 0.0]
+            sliceNode = crosshair.GetCursorPositionXYZ(xyz)
+            if sliceNode is None or sliceNode.GetID() != self.mainSliceNodeID() or self.hoverText is None:
+                self._setHover("")
+                return
+            ras = [0.0, 0.0, 0.0]
+            crosshair.GetCursorPositionRAS(ras)
+            self._setHover(self.hoverText(ras) or "")
+        except Exception:
+            logging.debug("Dynamic PET Modeling: mouse text failed", exc_info=True)
+
+    def voxelAt(self, ras, volume=None):
+        """(k, j, i) of the voxel of volume (default the summed image) at ras, None outside it."""
+        volume = volume or self.mainVolume
+        if volume is None:
+            return None
+        matrix = vtk.vtkMatrix4x4()
+        volume.GetRASToIJKMatrix(matrix)
+        i, j, k = (int(round(c)) for c in matrix.MultiplyPoint((ras[0], ras[1], ras[2], 1.0))[:3])
+        dims = volume.GetImageData().GetDimensions() if volume.GetImageData() is not None else (0, 0, 0)
+        if not (0 <= i < dims[0] and 0 <= j < dims[1] and 0 <= k < dims[2]):
+            return None
+        return k, j, i
 
     def _mainLayers(self):
         return (self.mainVolume.GetID() if self.mainVolume else None,
@@ -763,7 +951,7 @@ class ModelingSession:
         """Show the segments shownIds (target, reference) of the segmentation in the large view only; the
         segmentation's own view and segment visibility are restored on close or when another one is picked."""
         if self.segmentState is not None:
-            display, viewIDs, visible, fill = self.segmentState
+            display, viewIDs, visible, fill, wasVisible = self.segmentState
             if slicer.mrmlScene.IsNodePresent(display):
                 display.RemoveAllViewNodeIDs()
                 for viewID in viewIDs:
@@ -771,6 +959,7 @@ class ModelingSession:
                 for segmentId, shown in visible.items():
                     display.SetSegmentVisibility(segmentId, shown)
                 display.SetOpacity2DFill(fill)
+                display.SetVisibility(wasVisible)
             self.segmentState = None
         self.segmentation = segmentation
         if segmentation is None:
@@ -782,7 +971,8 @@ class ModelingSession:
         viewIDs = [display.GetNthViewNodeID(i) for i in range(display.GetNumberOfViewNodeIDs())]
         ids = DynamicPETModelingLogic.segmentIds(segmentation)
         self.segmentState = (display, viewIDs, {s: bool(display.GetSegmentVisibility(s)) for s in ids},
-                             display.GetOpacity2DFill())
+                             display.GetOpacity2DFill(), bool(display.GetVisibility()))
+        display.SetVisibility(self.segmentsVisible)
         display.SetOpacity2DFill(SEGMENT_FILL_OPACITY)
         display.SetVisibility2DOutline(True)
         mainID = self.mainSliceNodeID()
@@ -790,6 +980,13 @@ class ModelingSession:
         if mainID:
             display.AddViewNodeID(mainID)
         self.showSegments(shownIds)
+
+    def setSegmentsVisible(self, visible):
+        """Show or hide the segments in the large view (the outlines; the names at the mouse stay)."""
+        self.segmentsVisible = bool(visible)
+        display = self.segmentation.GetDisplayNode() if self.segmentation is not None else None
+        if display is not None:
+            display.SetVisibility(self.segmentsVisible)
 
     def showSegments(self, shownIds):
         if self.segmentation is None or self.segmentation.GetDisplayNode() is None:
@@ -1111,8 +1308,13 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         self.k2refSpin.specialValueText = "not used"
         self.k2refSpin.toolTip = "k2' of the reference region (Logan 1996); 0: the term is left out"
         self.k2refLabel = qt.QLabel("Reference k2':")
-        graphicalForm.addRow(self.k2refLabel, self.k2refSpin)
         modelForm.addRow(self.graphicalBox)
+        # the reference's k2' (Logan reference, SRTM2)
+        self.k2refBox = qt.QWidget()
+        k2refForm = qt.QFormLayout(self.k2refBox)
+        k2refForm.setContentsMargins(0, 0, 0, 0)
+        k2refForm.addRow(self.k2refLabel, self.k2refSpin)
+        modelForm.addRow(self.k2refBox)
 
         # SUVR window
         self.windowBox = qt.QWidget()
@@ -1139,20 +1341,30 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         buttons.addWidget(self.previewButton)
         buttons.addWidget(self.fitAllButton)
         modelForm.addRow(buttons)
+        self.segmentsCheck = qt.QCheckBox("Show segments")
+        self.segmentsCheck.checked = True
+        self.segmentsCheck.toolTip = ("Segment outlines on the summed image (left). The segment under the mouse is "
+                                      "named there with its results either way")
         self.showAllCheck = qt.QCheckBox("Show all fitted segments")
         self.showAllCheck.checked = False
         self.showAllCheck.toolTip = ("Show every segment that has a result (after Fit all segments) on the summed "
                                      "image, not only the target and the reference")
-        modelForm.addRow(self.showAllCheck)
+        segmentsRow = qt.QHBoxLayout()
+        segmentsRow.addWidget(self.segmentsCheck)
+        segmentsRow.addWidget(self.showAllCheck)
+        segmentsRow.addStretch(1)
+        modelForm.addRow(segmentsRow)
         self.allCurvesCheck = qt.QCheckBox("Show all segments in the curves")
         self.allCurvesCheck.checked = True
         self.allCurvesCheck.toolTip = ("Time-activity curves of every segment (faint) besides the target and the "
                                        "reference; off: only the target and the reference")
         modelForm.addRow(self.allCurvesCheck)
         exportRow = qt.QHBoxLayout()
-        self.tableCheck = qt.QCheckBox("Results table in the scene")
+        self.tableCheck = qt.QCheckBox("Results and TAC tables in the scene")
         self.tableCheck.checked = True
-        self.tableCheck.toolTip = "Fit all segments also makes (or updates) a table node with the results"
+        self.tableCheck.toolTip = ("Fit all segments also makes (or updates) a table node of the results and one of "
+                                   "the TACs with the fitted curves (saved with the scene), named by the volume and "
+                                   "the model: 'dynamic Bq/ml SRTM2', 'dynamic Bq/ml SRTM2 TACs'")
         self.exportButton = qt.QPushButton("Export CSV...")
         self.exportButton.toolTip = "Save the results as CSV, and the curves next to it (<name>_TACs.csv)"
         exportRow.addWidget(self.tableCheck)
@@ -1262,6 +1474,7 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         self.previewButton.connect("clicked()", self.onPreview)
         self.fitAllButton.connect("clicked()", self.onFitAll)
         self.showAllCheck.connect("toggled(bool)", lambda on: self._showSegments())
+        self.segmentsCheck.connect("toggled(bool)", self.onSegmentsVisibleToggled)
         self.allCurvesCheck.connect("toggled(bool)", lambda on: self._refreshPlot())
         self.exportButton.connect("clicked()", self.onExport)
         self.mapButton.connect("clicked()", self.onMaps)
@@ -1273,9 +1486,12 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         self.closeButton.connect("clicked()", self.onClose)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartCloseEvent, self.onSceneClose)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.NodeAboutToBeRemovedEvent, self.onNodeRemoved)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndImportEvent, self.onSceneImported)
         self.onModelChanged()
         self.onTimeZeroChanged()
         self._updateButtons()
+        # a scene with a fit loaded before the panel was made: fitted again when the module (or a workflow) shows it
+        self._restorePending = bool(self._savedFit()[0])
 
     @staticmethod
     def _nodeSelector(nodeTypes, toolTip):
@@ -1453,7 +1669,8 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         words = (("blood", "aort", "ventric", "lv", "carotid", "sinus", "atri", "heart")
                  if plasma else ("cerebell", "reference", "ref", "occipital", "pons", "white"))
         for i, segmentId in enumerate(ids):
-            if any(word in names[segmentId] for word in words):
+            name = names[segmentId]
+            if "except" not in name and any(word in name for word in words):     # not 'Brainstem (except pons)'
                 return i
         return len(ids) - 1
 
@@ -1501,16 +1718,25 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
             "Region without specific binding (e.g. the cerebellum for many receptor tracers)")
         self.inputLabel.visible = self.inputCombo.visible = plasma
         self.plasmaFileLabel.visible = self.plasmaRow.visible = plasma and self.inputCombo.currentData == INPUT_FILE
-        fitted = spec.method in ("compartment", "srtm")
+        fitted = spec.method in ("compartment", "srtm", "srtm2")
         self.parameterBox.visible = fitted
         self.weightingLabel.visible = self.weightingCombo.visible = spec.method != "ratio"
         self.graphicalBox.visible = spec.method == "graphical"
-        self.k2refLabel.visible = self.k2refSpin.visible = key == "LoganRef"
+        self.k2refBox.visible = key in ("LoganRef", "SRTM2")
+        self.k2refSpin.specialValueText = "automatic (median of SRTM fits)" if key == "SRTM2" else "not used"
+        self.k2refSpin.toolTip = (
+            "k2' of the reference region, the same for every segment; 0: automatic, the median k2' of the "
+            "segments' SRTM fits that fit well and are not at a bound" if key == "SRTM2" else
+            "k2' of the reference region (Logan 1996); 0: the term is left out")
         self.windowBox.visible = spec.method == "ratio"
         if fitted:
             self._fillParameterTable(key)
+        # the reference guessed again only when the kind of input changes (a reference region <-> a blood pool):
+        # SRTM2 -> SRTM keeps the reference picked
+        kindChanged = getattr(self, "_referenceKind", None) != spec.inputKind
+        self._referenceKind = spec.inputKind
         segmentation = self.segmentationSelector.currentNode()
-        if segmentation is not None and not self._updating:
+        if segmentation is not None and not self._updating and (kindChanged or self.referenceId() is None):
             infos = self.logic.segmentInfo(segmentation)
             ids = [i for i, _, _ in infos]
             if len(ids) > 1:
@@ -1609,6 +1835,68 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         if self.showAllCheck.checked:
             shown += [s for s, r in self.results.items() if not r.get("error")]
         return tuple(s for s in shown if s)
+
+    def onSegmentsVisibleToggled(self, on):
+        self.showAllCheck.enabled = bool(on)
+        if self.session is not None:
+            self.session.setSegmentsVisible(on)
+
+    def _hoverLabels(self, analysis):
+        """(label array on the first frame's grid (0: none, n: the n-th segment), segment IDs) of the analysis."""
+        cached = getattr(self, "_hoverCache", None)
+        if cached is not None and cached[0] is analysis.indexes:
+            return cached[1]
+        volume = self.session.mainVolume if self.session is not None else None
+        shape = slicer.util.arrayFromVolume(volume).shape if volume is not None else None
+        out = None
+        if shape is not None and analysis.indexes:
+            ids = list(analysis.indexes)
+            labels = np.zeros(int(np.prod(shape)), dtype=np.int32)
+            for n, segmentId in enumerate(ids, start=1):
+                indexes = analysis.indexes[segmentId]
+                if indexes.size and indexes.max() < labels.size:
+                    labels[indexes] = n
+            out = (labels.reshape(shape), ids)
+        self._hoverCache = (analysis.indexes, out)
+        return out
+
+    def _hoverText(self, ras):
+        """The segment at ras on the summed image with its results (fit of the shown model) and the value of the
+        map shown; '' outside the segments."""
+        analysis, session = self.analysis, self.session
+        if analysis is None or session is None:
+            return ""
+        lines = []
+        voxel = session.voxelAt(ras)
+        labelled = self._hoverLabels(analysis) if voxel is not None else None
+        if labelled is not None:
+            labels, ids = labelled
+            n = int(labels[voxel]) if all(0 <= v < d for v, d in zip(voxel, labels.shape)) else 0
+            if n:
+                segmentId = ids[n - 1]
+                text = analysis.name(segmentId)
+                if segmentId == self.referenceId():
+                    text += " (reference)"
+                result = self.results.get(segmentId) if self.resultsModel else None
+                if result is not None and not result.get("error"):
+                    values = result.get("values") or {}
+                    shown = [f"{k} {kin.formatNumber(values[k])}" for k in kin.model(self.resultsModel).reports
+                             if values.get(k) is not None and k not in ("delay", "intercept", "t*")]
+                    r2 = (result.get("metrics") or {}).get("R2")
+                    if r2 is not None:
+                        shown.append(f"R2 {kin.formatNumber(r2)}")
+                    text += "\n" + ", ".join(shown)
+                    if result.get("warnings"):
+                        text += "\n" + "; ".join(result["warnings"])
+                lines.append(text)
+        mapVolume = session.mapVolume
+        if mapVolume is not None and slicer.mrmlScene.IsNodePresent(mapVolume):
+            mapVoxel = session.voxelAt(ras, mapVolume)
+            if mapVoxel is not None:
+                value = float(slicer.util.arrayFromVolume(mapVolume)[mapVoxel])
+                lines.append(f"{mapVolume.GetAttribute(KM_PREFIX + 'Map') or 'Map'} (voxel): "
+                             f"{kin.formatNumber(value)}")
+        return "\n".join(lines)
 
     def _showSegments(self):
         if self.session is not None:
@@ -1827,10 +2115,18 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
             self.results = {}
         self.results[target] = result
         self.resultsModel = key
-        self.resultLabel.text = self._summary(analysis.name(target), result)
+        self._saveFit("all" if len(self.results) > 1 else "preview")
+        self.resultLabel.text = self._summary(analysis.name(target), result) + self._k2refNote(key)
         self._refreshPlot()
         self._refreshTable()
         self._updateButtons()
+
+    def _k2refNote(self, key):
+        """' Reference k2' automatic: ...' after an SRTM2 with the automatic k2'."""
+        if key != "SRTM2" or self.k2refSpin.value or not self.logic.lastK2ref:
+            return ""
+        value, count = self.logic.lastK2ref
+        return f" Reference k2' automatic: {kin.formatNumber(value)} 1/min (median of {count} SRTM fits)."
 
     @staticmethod
     def _summary(name, result):
@@ -1879,13 +2175,19 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         self.resultLabel.text = f"{len(results) - len(failed)} segments fitted with {kin.model(key).title}."
         if failed:
             self.resultLabel.text += f" Not fitted: {', '.join(failed)}."
+        self.resultLabel.text += self._k2refNote(key)
         if self.targetId() in results and not results[self.targetId()].get("error"):
             self.resultLabel.text += "\n" + self._summary(analysis.name(self.targetId()), results[self.targetId()])
+        tables = {}
         if self.tableCheck.checked:
-            name = f"{analysis.sequence.GetName()} {key} results"
-            existing = slicer.mrmlScene.GetFirstNodeByName(name)
-            table = existing if existing is not None and existing.IsA("vtkMRMLTableNode") else None
-            self.logic.resultsTable(analysis, results, key, name, table)
+            base = self.logic.tableBaseName(analysis.sequence)       # 'dynamic Bq/ml': short file names
+            name = f"{base} {key}"
+            tables["ResultsTable"] = self.logic.resultsTable(analysis, results, key, name,
+                                                             self._fitTable(analysis.sequence, name, "ResultsTable"))
+            name = f"{base} {key} TACs"
+            tables["TacTable"] = self.logic.tacTable(analysis, results, key, name,
+                                                     self._fitTable(analysis.sequence, name, "TacTable"))
+        self._saveFit("all", tables)
         self._showSegments()
         self._refreshPlot()
         self._refreshTable()
@@ -1934,7 +2236,7 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
             try:
                 return self.logic.parametricMaps(analysis, key, self.referenceId(), options, self.plasma(),
                                                  self.mapThresholdSpin.value, self.insideCheck.checked, progress,
-                                                 brainMask=self.brainMask())
+                                                 brainMask=self.brainMask(), settings=self.fitState("maps"))
             finally:
                 qt.QApplication.restoreOverrideCursor()
                 dialog.close()
@@ -1946,7 +2248,12 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         names = ", ".join(node.GetName() for node in maps.values())
         tStar = f" (t* {options['tStar']:.1f} min)" if kin.model(key).method == "graphical" else ""
         shown = maps.get("BPnd") or next(iter(maps.values()))
-        self.mapLabel.text = f"Made {names}{tStar}. {shown.GetName()} is shown in the large view."
+        self.mapLabel.text = (f"Made {names}{tStar}. {shown.GetName()} is shown in the large view."
+                              + self._k2refNote(key))
+        try:        # shown again in the large view when the saved scene is loaded
+            self.logic.getParameterNode().SetNodeReferenceID(KM_PREFIX + "Map", shown.GetID())
+        except Exception:
+            logging.debug("Dynamic PET Modeling: could not keep the map", exc_info=True)
         if self.session is not None:
             self.session.setMapVolume(shown)
 
@@ -1967,6 +2274,8 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
                                            self.frameColorCombo.currentText, self.summedColorCombo.currentText,
                                            self.frameWindowCheck.checked)
             self.session.onRowClicked = self._selectTarget
+            self.session.hoverText = self._hoverText
+            self.session.segmentsVisible = self.segmentsCheck.checked
             self.session.open()
             self.session.setSegmentation(self.segmentationSelector.currentNode(), self.shownSegmentIds())
         except Exception as error:
@@ -2023,9 +2332,11 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         # entering the module can ask to open the layout more than once: Review/Edit kept open is asked about once
         self._reviewEditKept = False
         try:
+            self._selectSavedFitInputs()
             self.selectInputs()
             if self.session is None and self.sequenceSelector.currentNode() is not None:
                 self.onOpen()
+            self.restoreSavedFit()
         finally:
             self._reviewEditKept = None
 
@@ -2040,8 +2351,181 @@ class DynamicPETModelingWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         ScriptedLoadableModuleWidget.cleanup(self)
 
     def onSceneClose(self, caller, event):
+        self._restorePending = False
         self.onClose()
         self._invalidate(curves=True)
+
+    # --- the fit saved with the scene ------------------------------------------------------------
+    def _savedFit(self):
+        """(settings, parameter node) of the fit kept in the scene; ({}, node or None) without one."""
+        try:
+            node = slicer.mrmlScene.GetSingletonNode(self.moduleName, "vtkMRMLScriptedModuleNode")
+        except Exception:
+            node = None
+        text = node.GetParameter(FIT_STATE_PARAMETER) if node is not None else ""
+        try:
+            return (json.loads(text) if text else {}), node
+        except ValueError:
+            return {}, node
+
+    def _fitTable(self, sequence, name, role):
+        """The table node of this series' results / TACs to update: by name and series, else the one of the last fit
+        (kept in the parameter node: a loaded scene's table, whatever its series' ID is now)."""
+        table = self.logic.seriesTable(sequence, name)
+        if table is None:
+            node = self._savedFit()[1]
+            saved = node.GetNodeReference(KM_PREFIX + role) if node is not None else None
+            if saved is not None and saved.GetName() == name:
+                table = saved
+        return table
+
+    def fitState(self, kind="all"):
+        """The settings of the fit (JSON-able): model, input, time zero, weighting, parameters, options, segments."""
+        key = self.modelKey()
+        params = self.parameterRows.get(key)
+        return {"kind": kind, "model": key, "input": self.inputCombo.currentData,
+                "plasmaPath": self.plasmaPath.currentPath, "plasmaUnit": self.plasmaUnitCombo.currentData,
+                "timeZero": self.timeZeroCombo.currentData, "injectionMin": self.injectionSpin.value,
+                "weighting": self.weightingCombo.currentData,
+                "parameters": [p.asDict() for p in params] if params else None,
+                "tStar": self.tStarSpin.value, "autoTStar": self.autoTStarCheck.checked,
+                "maxError": self.maxErrorSpin.value, "k2ref": self.k2refSpin.value,
+                "window": [self.windowStartSpin.value, self.windowEndSpin.value],
+                "target": self.targetId(), "reference": self.referenceId(),
+                "showAll": self.showAllCheck.checked, "allCurves": self.allCurvesCheck.checked,
+                "tables": self.tableCheck.checked, "mapThreshold": self.mapThresholdSpin.value,
+                "inside": self.insideCheck.checked, "clip": self.clipCheck.checked}
+
+    def _saveFit(self, kind, tables=None):
+        """The fit kept in the parameter node with its series and segmentation (and tables): saved with the scene."""
+        try:
+            node = self.logic.getParameterNode()
+            node.SetParameter(FIT_STATE_PARAMETER, json.dumps(self.fitState(kind)))
+            sequence, segmentation = self.sequenceSelector.currentNode(), self.segmentationSelector.currentNode()
+            node.SetNodeReferenceID(KM_PREFIX + "Sequence", sequence.GetID() if sequence is not None else None)
+            node.SetNodeReferenceID(KM_PREFIX + "Segmentation",
+                                    segmentation.GetID() if segmentation is not None else None)
+            for role, table in (tables or {}).items():
+                node.SetNodeReferenceID(KM_PREFIX + role, table.GetID() if table is not None else None)
+        except Exception:
+            logging.warning("Dynamic PET Modeling: could not keep the fit in the scene", exc_info=True)
+
+    def applyFitState(self, state):
+        """The settings of a saved fit (fitState) back in the panel."""
+        def pick(combo, data):
+            index = combo.findData(data) if data is not None else -1
+            if index >= 0 and combo.currentIndex != index:
+                combo.setCurrentIndex(index)
+
+        pick(self.modelCombo, state.get("model"))
+        pick(self.inputCombo, state.get("input"))
+        if state.get("plasmaPath"):
+            self.plasmaPath.currentPath = state["plasmaPath"]
+        pick(self.plasmaUnitCombo, state.get("plasmaUnit"))
+        pick(self.weightingCombo, state.get("weighting"))
+        index = self.timeZeroCombo.findData(state.get("timeZero"))
+        try:
+            enabled = index >= 0 and self.timeZeroCombo.model().item(index).isEnabled()
+        except Exception:
+            enabled = index >= 0
+        if enabled:
+            self.timeZeroCombo.setCurrentIndex(index)
+        if state.get("injectionMin") is not None:
+            self.injectionSpin.value = float(state["injectionMin"])
+        key = self.modelKey()
+        saved = {p.get("name"): p for p in state.get("parameters") or []}
+        if saved and key == state.get("model"):
+            rows = kin.model(key).defaultParameters()
+            for p in rows:
+                values = saved.get(p.name)
+                if values:
+                    p.initial, p.lower, p.upper = (float(values[k]) for k in ("initial", "lower", "upper"))
+                    p.fitted = bool(values.get("fitted", True))
+            self.parameterRows[key] = rows
+            self._fillParameterTable(key)
+        for spin, name in ((self.tStarSpin, "tStar"), (self.maxErrorSpin, "maxError"), (self.k2refSpin, "k2ref"),
+                           (self.mapThresholdSpin, "mapThreshold")):
+            if state.get(name) is not None:
+                spin.value = float(state[name])
+        for check, name in ((self.autoTStarCheck, "autoTStar"), (self.showAllCheck, "showAll"),
+                            (self.allCurvesCheck, "allCurves"), (self.tableCheck, "tables"),
+                            (self.insideCheck, "inside"), (self.clipCheck, "clip")):
+            if state.get(name) is not None:
+                check.checked = bool(state[name])
+        window = state.get("window") or []
+        if len(window) == 2:
+            for spin, value in zip((self.windowStartSpin, self.windowEndSpin), window):
+                spin.blockSignals(True)
+                spin.value = float(value)
+                spin.blockSignals(False)
+        pick(self.referenceCombo, state.get("reference"))
+        pick(self.targetCombo, state.get("target"))
+        self._invalidate()
+        self._update()
+
+    def _selectSavedFitInputs(self):
+        """A scene with a fit loaded: its series and segmentation picked (when none is picked yet)."""
+        if not getattr(self, "_restorePending", False):
+            return
+        state, node = self._savedFit()
+        if not state or node is None:
+            return
+        for selector, role in ((self.sequenceSelector, "Sequence"), (self.segmentationSelector, "Segmentation")):
+            saved = node.GetNodeReference(KM_PREFIX + role)
+            if saved is not None and selector.currentNode() is None:
+                selector.setCurrentNode(saved)
+
+    def restoreSavedFit(self):
+        """Once after a scene with a fit was loaded (or the panel made with one in the scene): when the panel shows
+        the saved fit's series and segmentation, its settings back and the fit made again (the curves, results and
+        plot, the scene's tables updated in place), the saved map in the large view. True when it was done."""
+        if not getattr(self, "_restorePending", False):
+            return False
+        state, node = self._savedFit()
+        sequence = node.GetNodeReference(KM_PREFIX + "Sequence") if node is not None else None
+        segmentation = node.GetNodeReference(KM_PREFIX + "Segmentation") if node is not None else None
+        if not state or sequence is None or segmentation is None:
+            self._restorePending = False
+            return False
+        if self.sequenceSelector.currentNode() is not sequence or \
+                self.segmentationSelector.currentNode() is not segmentation:
+            return False            # not shown yet with these inputs: done when it is (a workflow's Modeling step)
+        self._restorePending = False
+        logging.info(f"Dynamic PET Modeling: the saved fit ({state.get('model')}) made again")
+        try:
+            self.applyFitState(state)
+            if state.get("kind") == "preview":
+                self.onPreview()
+            else:
+                self.onFitAll()
+            shown = node.GetNodeReference(KM_PREFIX + "Map")
+            if shown is not None and self.session is not None:
+                self.session.setMapVolume(shown)
+                self.mapLabel.text = f"{shown.GetName()} is shown in the large view."
+        except Exception:
+            logging.exception("Dynamic PET Modeling: could not make the saved fit again")
+        return True
+
+    def onSceneImported(self, caller=None, event=None):
+        """A scene was loaded: its fit is made again when the panel shows its inputs (now, when the module is
+        shown)."""
+        self._restorePending = bool(self._savedFit()[0])
+        if not self._restorePending:
+            return
+
+        tries = [0]
+
+        def whenIdle():
+            scene = slicer.mrmlScene
+            if scene.IsImporting() or scene.IsClosing() or scene.IsBatchProcessing():
+                tries[0] += 1
+                if tries[0] < 6000:         # 10 minutes
+                    qt.QTimer.singleShot(100, whenIdle)
+                return
+            if slicer.util.selectedModule() == self.moduleName:
+                self.enter()
+
+        qt.QTimer.singleShot(300, whenIdle)
 
     @vtk.calldata_type(vtk.VTK_OBJECT)
     def onNodeRemoved(self, caller, event, node):
@@ -2135,10 +2619,16 @@ class DynamicPETModelingTest(ScriptedLoadableModuleTest):
         self.assertAlmostEqual(injected.timeZeroS, -30.0)
         table = logic.resultsTable(analysis, results, "SRTM")
         self.assertEqual(table.GetNumberOfRows(), 1)
+        tacs = logic.tacTable(analysis, results, "SRTM")
+        self.assertEqual(tacs.GetNumberOfRows(), len(analysis.frames))
         folder = _testFolder()
         written = logic.exportCsv(os.path.join(folder, "srtm.csv"), analysis, results, "SRTM")
         self.assertTrue(all(os.path.exists(p) for p in written))
         maps = logic.parametricMaps(analysis, "SRTM", ids["Cerebellum"], thresholdPercent=1.0)
         bp = slicer.util.arrayFromVolume(maps["BPnd"])
         self.assertAlmostEqual(float(np.median(bp[3:9, 3:9, 2:8])), 2.0, delta=0.2)
+        # SRTM2 with the automatic k2' (the median of the SRTM fits)
+        results = logic.fitSegments(analysis, "SRTM2", referenceId=ids["Cerebellum"], segmentIds=[ids["Target"]])
+        self.assertAlmostEqual(results[ids["Target"]]["values"]["BPnd"], 2.0, delta=0.1)
+        self.assertIsNotNone(logic.lastK2ref)
         self.delayDisplay("Dynamic PET Modeling test passed")

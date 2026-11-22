@@ -27,6 +27,18 @@ DEFAULT_BSPLINE_GRID = 5
 INITIALIZATIONS = (("Geometric centers", "useGeometryAlign"), ("Centers of mass", "useMomentsAlign"), ("None", "Off"))
 DEFAULT_INITIALIZATION = "useGeometryAlign"
 
+# Registration engine of the frames: the iterative multi-resolution engine (sitkreg, as in the Neuro normalization and
+# PET to CT/MR Registration; in-process, rigid / affine) or BRAINSFit (a CLI run per frame). B-spline passes always
+# run with BRAINSFit. The iterative engine starts every frame where it is (the frames of one acquisition share the
+# scanner's coordinates) and keeps that position when the result does not improve the match.
+ENGINE_ITERATIVE = "iterative"
+ENGINE_BRAINSFIT = "brainsfit"
+ENGINES = (("Iterative multi-resolution", ENGINE_ITERATIVE), ("BRAINSFit", ENGINE_BRAINSFIT))
+DEFAULT_ENGINE = ENGINE_ITERATIVE
+ITERATIVE_COARSEST_MM = 8.0           # first pyramid level: frames are close, no need for the 16 mm level
+DEFAULT_ITERATIVE_SPACING_MM = 2.0    # last level; never finer than the frame voxels
+DEFAULT_ITERATIVE_QUALITY = "Standard"
+
 # frame status after registration
 REGISTERED = "registered"
 REFERENCE = "reference"
@@ -71,10 +83,30 @@ def transformTypes(method, twoPass=False, secondMethod=DEFAULT_SECOND_METHOD):
     return [method, secondMethod]
 
 
-def methodText(method, twoPass=False, secondMethod=DEFAULT_SECOND_METHOD):
-    """'Rigid' or 'Rigid, then Affine to the motion corrected sum'."""
+def passEngine(engine, transformType):
+    """Engine that runs a pass: the iterative engine for its rigid / affine passes, BRAINSFit otherwise."""
+    return ENGINE_ITERATIVE if engine == ENGINE_ITERATIVE and transformType != "BSpline" else ENGINE_BRAINSFIT
+
+
+def iterativeSpacing(spacingMm, voxelSpacing):
+    """Last level of the iterative engine (mm): spacingMm, but never finer than the frame's finest voxel size."""
+    return max(float(spacingMm), float(min(voxelSpacing)))
+
+
+def engineText(engine, types):
+    """'iterative', 'BRAINSFit' or 'iterative; B-spline by BRAINSFit' for the passes (transform types)."""
+    engines = {passEngine(engine, t) for t in types}
+    if engines == {ENGINE_BRAINSFIT}:
+        return "BRAINSFit"
+    return "iterative" + ("; B-spline by BRAINSFit" if ENGINE_BRAINSFIT in engines else "")
+
+
+def methodText(method, twoPass=False, secondMethod=DEFAULT_SECOND_METHOD, engine=None):
+    """'Rigid' or 'Rigid, then Affine to the motion corrected sum'; with engine, followed by it in brackets
+    ('Rigid (iterative)')."""
     types = transformTypes(method, twoPass, secondMethod)
-    return types[0] if len(types) == 1 else f"{types[0]}, then {types[1]} to the motion corrected sum"
+    text = types[0] if len(types) == 1 else f"{types[0]}, then {types[1]} to the motion corrected sum"
+    return text + (f" ({engineText(engine, types)})" if engine else "")
 
 
 def rowsPass(method, twoPass=False, secondMethod=DEFAULT_SECOND_METHOD):

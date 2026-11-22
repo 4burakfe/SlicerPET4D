@@ -61,3 +61,37 @@ def test_registration_methods_are_released():
                     SR.RIGID, spacing, "Fast", None, "current", deformable=True, gridSpacingMm=50.0, passes=1,
                     fieldGeometry=(shape, matrix))
     assert live() == before
+
+
+def test_pyramid_starts_at_coarsest():
+    assert SR.pyramid(2.0, (64, 64, 64)) == [8, 4, 2, 1]
+    assert SR.pyramid(2.0, (64, 64, 64), coarsestMm=8.0) == [4, 2, 1]
+    assert SR.pyramid(4.0, (40, 48, 48), coarsestMm=8.0) == [2, 1]
+
+
+def test_motion_correction_frame():
+    """Motion Correction's use: two frames of one acquisition (same grid), both functional, starting where they are
+    and a pyramid from 8 mm. A moved frame is moved back; a frame that did not move stays where it is."""
+    from DICOMGatedDynamicPETLib import motioncorrection as mc
+    spacing = 4.0
+    shape = (40, 48, 48)
+    matrix = np.diag([spacing, spacing, spacing, 1.0])
+    reference = phantom(shape, spacing, (96, 96, 80))
+    moved = phantom(shape, spacing, (104, 94, 80))             # 8 mm R, 2 mm P
+    finalMm = mc.iterativeSpacing(mc.DEFAULT_ITERATIVE_SPACING_MM, (spacing,) * 3)
+
+    def run(frame):
+        return SR.register(SR.ImageInput(reference, matrix, SR.KIND_FUNCTIONAL),
+                           SR.ImageInput(frame, matrix, SR.KIND_FUNCTIONAL), None, SR.RIGID, finalMm,
+                           mc.DEFAULT_ITERATIVE_QUALITY, None, SR.INIT_CURRENT,
+                           coarsestMm=mc.ITERATIVE_COARSEST_MM)
+
+    result = run(moved)
+    assert result["levels"] == [8.0, 4.0]
+    # the matrix is the correction (frame -> reference, to parent); its inverse is the motion of the frame
+    shift, angles = mc.rigidMotion(np.linalg.inv(result["matrix"]), (96.0, 96.0, 80.0))
+    np.testing.assert_allclose(shift, (8.0, -2.0, 0.0), atol=1.0)
+    assert max(abs(a) for a in angles) < 1.0
+    still = run(reference.copy())
+    shift, angles = mc.rigidMotion(np.linalg.inv(still["matrix"]), (96.0, 96.0, 80.0))
+    assert max(abs(v) for v in shift) < 0.5 and max(abs(a) for a in angles) < 0.5

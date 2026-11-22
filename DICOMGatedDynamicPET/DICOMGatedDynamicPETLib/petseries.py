@@ -514,6 +514,21 @@ def lpsToRasMatrix(origin, spacing, direction):
     return matrix.tolist()
 
 
+def rightHanded(ijkToRas, sliceCount):
+    """(IJK-to-RAS matrix, reversed) of a volume made right handed as Slicer makes a left handed one it reads
+    (vtkMRMLVolumeNode::SetIJKCoordinateSystemToRightHanded): the slice axis (K) reversed, so the voxels [k, j, i] are
+    then read from the last slice (array[::-1]); (the matrix, False) when it is right handed already. A left handed
+    volume (e.g. a NIfTI in LAS) goes wrong in Slicer: a CLI output on its grid is read back with its slices
+    reversed."""
+    m = np.array(ijkToRas, dtype=float)
+    if np.linalg.det(m[:3, :3]) >= 0:
+        return m, False
+    out = m.copy()
+    out[:3, 3] = m[:3, 3] + m[:3, 2] * (int(sliceCount) - 1)
+    out[:3, 2] = -m[:3, 2]
+    return out, True
+
+
 def rescaled(ds):
     """Pixel values of one image after its own Rescale Slope / Intercept (float64, rows x columns)."""
     pixels = ds.pixel_array.astype(np.float64)

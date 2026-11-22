@@ -233,3 +233,12 @@ def test_brainsfit_options_and_grid():
         reg.parseGrid("2")
     with pytest.raises(ValueError):
         reg.parseGrid("4,5")
+
+
+def test_default_engine_is_iterative_rigid():
+    """The PET to the same patient's CT/MR: iterative rigid by default; BRAINSFit stays selectable."""
+    assert reg.DEFAULT_ENGINE == reg.ENGINE_ITERATIVE
+    assert reg.ENGINES[0][1] == reg.ENGINE_ITERATIVE
+    assert reg.ENGINE_BRAINSFIT in [key for _, key in reg.ENGINES]
+    assert reg.DEFAULT_ITERATIVE_LINEAR == "Rigid" and not reg.DEFAULT_ITERATIVE_DEFORMABLE
+    assert reg.iterativeSteps() == ["Rigid (iterative)"]

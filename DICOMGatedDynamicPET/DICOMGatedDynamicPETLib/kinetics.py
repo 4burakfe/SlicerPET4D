@@ -18,6 +18,10 @@ Models (MODELS; "input" is the plasma input function, "reference" a region witho
     Logan       Logan plot, plasma input: VT (slope) from t*
     LoganRef    Logan plot, reference region (Logan 1996), optional k2': DVR (slope), BPnd = DVR - 1
     SRTM        simplified reference tissue model (Lammertsma & Hume 1996): R1, k2, BPnd; k2' = k2 / R1
+    SRTM2       SRTM with the reference's k2' fixed for every region (Wu & Carson 2002): R1, BPnd; k2 = R1 k2'.
+                Two parameters instead of three: stable where SRTM drifts to k2 -> 0 and BPnd -> its bound (a
+                small or noisy reference, a slow tracer). k2' from options["k2ref"] (srtm2K2ref: the median of
+                SRTM fits)
     SUVR        ratio of the target to the reference over a time window; BPnd = SUVR - 1
 
 The compartment models and SRTM are fitted by weighted least squares (Levenberg-Marquardt with bounds) to the frame
@@ -141,12 +145,19 @@ MODELS = {
                   ("R1", "k2", "k2'", "BPnd"),
                   "Simplified reference tissue model; k2' = k2 / R1. The voxel-wise maps use basis functions.",
                   voxelwise=True),
+    "SRTM2": Model("SRTM2", "SRTM2 (reference k2' fixed)", "reference", "srtm2",
+                   [_p("R1", 1.0, 0.0, 5.0, "", "K1 / K1' (relative delivery)"),
+                    _p("BPnd", 1.0, BPND_RANGE[0], BPND_RANGE[1], "", "non-displaceable binding potential")],
+                   ("R1", "k2", "k2'", "BPnd"),
+                   "SRTM with the reference's k2' the same for every region (Wu & Carson 2002): k2 = R1 k2', two "
+                   "fitted parameters. k2' given, or automatic: the median k2' of the regions' SRTM fits. The "
+                   "voxel-wise maps use basis functions.", voxelwise=True),
     "SUVR": Model("SUVR", "SUVR (ratio to the reference)", "reference", "ratio", [],
                   ("SUVR", "BPnd"),
                   "Mean of the target over the time window divided by the reference's; BPnd = SUVR - 1.",
                   voxelwise=True),
 }
-MODEL_ORDER = ("2TC", "2TCi", "1TC", "Patlak", "Logan", "SRTM", "LoganRef", "SUVR")
+MODEL_ORDER = ("2TC", "2TCi", "1TC", "Patlak", "Logan", "SRTM", "SRTM2", "LoganRef", "SUVR")
 
 UNITS = {"K1": "ml/ccm/min", "k2": "1/min", "k3": "1/min", "k4": "1/min", "delay": "min", "Ki": "ml/ccm/min",
          "VT": "ml/ccm", "VND": "ml/ccm", "V0": "ml/ccm", "k2'": "1/min", "t*": "min"}
@@ -564,6 +575,8 @@ def fit(key, frames, tissue, inputFunction=None, reference=None, blood=None, opt
         result = _fitCompartment(key, frames, tissue, inputFunction, blood, weights, opts)
     elif spec.method == "srtm":
         result = _fitSrtm(frames, tissue, reference, weights, opts)
+    elif spec.method == "srtm2":
+        result = _fitSrtm2(frames, tissue, reference, weights, opts)
     elif spec.method == "graphical":
         result = _fitGraphical(key, frames, tissue, inputFunction, reference, weights, opts)
     else:
@@ -751,6 +764,125 @@ def _fitSrtm(frames, tissue, reference, weights, opts):
             "curve": _coarseCurve(grid, curve), "graphical": None, "warnings": warnings}
 
 
+def _k2ref(opts):
+    """The reference's k2' of SRTM2 (1/min) from options["k2ref"]."""
+    value = opts.get("k2ref")
+    if value is None or not np.isfinite(float(value)) or float(value) <= 0:
+        raise ValueError("SRTM2 needs the reference's k2' (> 0): give it, or take the median of SRTM fits")
+    return float(value)
+
+
+def srtm2Basis(frames, data, reference, weights, k2ref, rates=BASIS_RATES):
+    """SRTM2 by basis functions for data (frames, or frames x voxels): C_T = R1 (C_R + (k2' - k2a) C_R * exp(-k2a t)),
+    for every basis rate k2a the weighted linear fit of R1; the rate with the smallest residual is kept.
+    {"R1", "k2", "BPnd"} (arrays for voxels)."""
+    _, _, _, basis = _referenceBasis(frames, reference, rates)
+    data = np.asarray(data, dtype=float)
+    single = data.ndim == 1
+    if single:
+        data = data[:, None]
+    use = np.asarray(weights) > 0
+    sqrtW = np.sqrt(np.asarray(weights, dtype=float))[use]
+    yw = sqrtW[:, None] * np.nan_to_num(data)[use]
+    yy = np.sum(yw * yw, axis=0)
+    refMeans = reference.frameMeans()
+    best = np.full(data.shape[1], np.inf)
+    bestR1 = np.zeros(data.shape[1])
+    bestRate = np.full(data.shape[1], rates[0])
+    for b, rate in enumerate(rates):
+        xw = sqrtW * (refMeans + (k2ref - rate) * basis[:, b])[use]
+        xx = float(xw @ xw)
+        if xx <= 0:
+            continue
+        xy = xw @ yw
+        r1 = xy / xx
+        wss = yy - r1 * xy
+        better = wss < best
+        best[better], bestR1[better], bestRate[better] = wss[better], r1[better], rate
+    k2 = bestR1 * k2ref
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bp = k2 / bestRate - 1.0
+    if single:
+        return {"R1": float(bestR1[0]), "k2": float(k2[0]), "BPnd": float(bp[0])}
+    return {"R1": bestR1, "k2": k2, "BPnd": bp}
+
+
+def _fitSrtm2(frames, tissue, reference, weights, opts):
+    k2ref = _k2ref(opts)
+    params = _parameterList("SRTM2", opts.get("parameters"))
+    grid, refGrid, convolver, _ = _referenceBasis(frames, reference, BASIS_RATES[:1])
+    sqrtW = np.sqrt(weights)
+    free = [p for p in params if p.fitted]
+    names = [p.name for p in free]
+    fixed = {p.name: p.initial for p in params}
+
+    def valuesOf(vector):
+        values = dict(fixed)
+        values.update(zip(names, vector))
+        values["k2"] = values["R1"] * k2ref
+        return values
+
+    def residuals(vector):
+        means = frames.frameMeans(grid, srtmCurve(valuesOf(vector), refGrid, convolver))
+        return np.nan_to_num(sqrtW * (means - np.nan_to_num(tissue)), nan=1e30)
+
+    warnings = []
+    if free:
+        initial = np.array([p.initial for p in free])
+        lower, upper = [p.lower for p in free], [p.upper for p in free]
+        starts = []
+        if all(p.fitted for p in params):
+            guess = srtm2Basis(frames, tissue, reference, weights, k2ref)
+            starts.append(np.array([guess[n] for n in names], dtype=float))
+        starts += _starts("SRTM2", initial, names, int(opts.get("starts") or 1))
+        best = None
+        for start in starts:
+            if not np.all(np.isfinite(start)):
+                continue
+            p, cost = levenbergMarquardt(residuals, np.clip(start, lower, upper), lower, upper)
+            if best is None or cost < best[1]:
+                best = (p, cost)
+        vector = best[0]
+        atBound = [n for n, v, lo, hi in zip(names, vector, lower, upper)
+                   if abs(v - lo) < 1e-9 * max(1, abs(lo)) or abs(v - hi) < 1e-9 * max(1, abs(hi))]
+        if atBound:
+            warnings.append("at a bound: " + ", ".join(atBound))
+    else:
+        vector = np.array([])
+    values = valuesOf(vector)
+    curve = srtmCurve(values, refGrid, convolver)
+    fitted = frames.frameMeans(grid, curve)
+    values["k2'"] = k2ref
+    return {"values": values, "parameters": {n: float(v) for n, v in zip(names, vector)},
+            "metrics": fitMetrics(tissue, fitted, weights, len(free)), "fitted": fitted,
+            "curve": _coarseCurve(grid, curve), "graphical": None, "warnings": warnings}
+
+
+def srtm2K2ref(results, weights=None, minR2=0.8, withCount=False):
+    """The reference's k2' for SRTM2 from SRTM fits of regions (fit() results): the median k2' (weighted by
+    weights, e.g. the voxel counts, when given) of the fits that are good (R2 >= minR2), not at a bound and with
+    BPnd inside its range. None when no fit qualifies. withCount: (k2', number of fits used)."""
+    values, w = [], []
+    for i, result in enumerate(results):
+        if not result or result.get("model") != "SRTM":
+            continue
+        v, metrics = result.get("values") or {}, result.get("metrics") or {}
+        k2p, bp, r2 = v.get("k2'"), v.get("BPnd"), metrics.get("R2")
+        if (k2p is None or not np.isfinite(k2p) or k2p <= 0 or r2 is None or r2 < minR2 or bp is None
+                or not BPND_RANGE[0] < bp < BPND_RANGE[1]
+                or any(str(x).startswith("at a bound") for x in result.get("warnings") or ())):
+            continue
+        values.append(float(k2p))
+        w.append(float(weights[i]) if weights is not None else 1.0)
+    if not values:
+        return (None, 0) if withCount else None
+    order = np.argsort(values)
+    values, w = np.asarray(values)[order], np.asarray(w)[order]
+    cumulative = np.cumsum(w)
+    value = float(values[np.searchsorted(cumulative, cumulative[-1] / 2.0)])
+    return (value, len(values)) if withCount else value
+
+
 # --- graphical methods ------------------------------------------------------------------------------
 def linearFit(x, y, weights):
     """Weighted straight line y = slope x + intercept: (slope, intercept), None when fewer than 2 points."""
@@ -896,7 +1028,8 @@ def _ratio_fit(frames, tissue, reference, opts):
 # Voxel-wise maps
 # ---------------------------------------------------------------------------
 VOXEL_MAPS = {"1TC": ("K1", "k2", "vB", "VT"), "Patlak": ("Ki", "V0"), "Logan": ("VT",),
-              "LoganRef": ("DVR", "BPnd"), "SRTM": ("BPnd", "R1", "k2"), "SUVR": ("SUVR",)}
+              "LoganRef": ("DVR", "BPnd"), "SRTM": ("BPnd", "R1", "k2"), "SRTM2": ("BPnd", "R1", "k2"),
+              "SUVR": ("SUVR",)}
 
 
 def parametricMaps(key, frames, data, inputFunction=None, reference=None, blood=None, options=None):
@@ -918,6 +1051,8 @@ def parametricMaps(key, frames, data, inputFunction=None, reference=None, blood=
     with np.errstate(divide="ignore", invalid="ignore"):
         if key == "SRTM":
             values = srtmBasis(frames, data, reference, weights)
+        elif key == "SRTM2":
+            values = srtm2Basis(frames, data, reference, weights, _k2ref(opts))
         elif key == "1TC":
             grid = frames.grid()
             plasma = _Convolver(grid, inputFunction.onGrid(grid))

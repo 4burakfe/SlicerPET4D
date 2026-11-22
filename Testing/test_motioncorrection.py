@@ -81,6 +81,21 @@ def test_transform_types():
     assert mc.transformTypes("Rigid", True, "Rigid") == ["Rigid", "Rigid"]
     assert mc.methodText("Rigid") == "Rigid"
     assert mc.methodText("Rigid", True) == "Rigid, then Rigid to the motion corrected sum"
+    assert mc.methodText("Rigid", engine=mc.ENGINE_ITERATIVE) == "Rigid (iterative)"
+    assert mc.methodText("Rigid", True, "BSpline", mc.ENGINE_ITERATIVE) == (
+        "Rigid, then BSpline to the motion corrected sum (iterative; B-spline by BRAINSFit)")
+    assert mc.methodText("BSpline", engine=mc.ENGINE_ITERATIVE) == "BSpline (BRAINSFit)"
+    assert mc.methodText("Affine", engine=mc.ENGINE_BRAINSFIT) == "Affine (BRAINSFit)"
+
+
+def test_engines():
+    assert mc.DEFAULT_ENGINE == mc.ENGINE_ITERATIVE
+    assert mc.passEngine(mc.ENGINE_ITERATIVE, "Rigid") == mc.ENGINE_ITERATIVE
+    assert mc.passEngine(mc.ENGINE_ITERATIVE, "Affine") == mc.ENGINE_ITERATIVE
+    assert mc.passEngine(mc.ENGINE_ITERATIVE, "BSpline") == mc.ENGINE_BRAINSFIT
+    assert mc.passEngine(mc.ENGINE_BRAINSFIT, "Rigid") == mc.ENGINE_BRAINSFIT
+    assert mc.iterativeSpacing(2.0, (4.0, 4.0, 3.27)) == pytest.approx(3.27)
+    assert mc.iterativeSpacing(2.0, (1.0, 1.0, 2.0)) == 2.0
     assert mc.rowsPass("Rigid", True) == 1
     assert mc.rowsPass("Rigid", True, "Rigid") == 1
     assert mc.rowsPass("Rigid", True, "Affine") == 0 and mc.rowsPass("Rigid") == 0

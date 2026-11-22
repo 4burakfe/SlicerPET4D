@@ -56,7 +56,7 @@ _MODULE_DIR = os.path.dirname(os.path.abspath(globals().get("__file__", "") or "
 if globals().get("__file__") and _MODULE_DIR not in sys.path:
     sys.path.insert(0, _MODULE_DIR)
 
-from DICOMGatedDynamicPETLib import petseries  # noqa: E402
+from DICOMGatedDynamicPETLib import bidspet, petseries  # noqa: E402
 from DICOMGatedDynamicPETLib import settings as petsettings  # noqa: E402
 
 UNIT_CODES = {petseries.UNITS_ACTIVITY: ("Bq/ml", "UCUM", "Becquerels/milliliter"),
@@ -92,6 +92,8 @@ class DICOMGatedDynamicPET(ScriptedLoadableModule):
         slicer.modules.dicomPlugins["DICOMGatedPET4DPlugin"] = DICOMGatedPET4DPluginClass
         slicer.modules.dicomPlugins["DICOMDynamicPET4DPlugin"] = DICOMDynamicPET4DPluginClass
         slicer.modules.dicomPlugins["DICOMStaticPET4DPlugin"] = DICOMStaticPET4DPluginClass
+        # the volume sequences saved without gzip by default (Gated / Dynamic PET Settings): much faster saving
+        slicer.app.connect("startupCompleted()", petsettings.applySequenceCompression)
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +332,7 @@ class DICOMGatedDynamicPETPluginClass(DICOMPlugin):
     def _sequence(self, name, indexName, indexUnit, attributes, prefix):
         """Empty sequence node for the frames; fill it with _addToSequence, then make the browser and proxy
         with _browse."""
+        petsettings.applySequenceCompression()      # its storage node, when saved: compressed by the setting
         sequenceNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSequenceNode",
                                                           slicer.mrmlScene.GenerateUniqueName(name))
         sequenceNode.SetIndexName(indexName)
@@ -634,6 +637,132 @@ def _show(volumeNodeID):
         logging.warning("Could not show the PET volume:\n" + traceback.format_exc())
 
 
+# ---------------------------------------------------------------------------
+# Dynamic PET from a BIDS NIfTI file
+# ---------------------------------------------------------------------------
+def loadBidsPet(path, summed=None, weighting=None, progress=None):
+    """A dynamic PET NIfTI (4D, e.g. sub-01_ses-01_trc-UCBJ_pet.nii.gz) with its BIDS .json sidecar (frame timing,
+    units, tracer) and the dataset's participants.tsv (age, sex), loaded as the DICOM loader loads a dynamic series:
+    the sequence '<file> dynamic <units>' (index Time, s from the scan start to the frame middle; every frame with the
+    DynamicPET.* timing attributes), its browser and proxy, the frame timing table and the summed image (summed: None
+    follows the setting; weighting: petseries.SUM_DURATION / SUM_COUNTS, None the setting). The voxels are kept as
+    they are (no rescaling, no decay correction). progress(index, total) returns False to stop. Returns (sequence,
+    summed volume or None)."""
+    import SimpleITK as sitk
+    sidecarFile = bidspet.sidecarPath(path)
+    if not sidecarFile:
+        raise ValueError(f"No .json sidecar next to {os.path.basename(path)} (the frame timing is in it)")
+    with open(sidecarFile, encoding="utf-8") as f:
+        sidecar = json.load(f)
+    participant = {}
+    try:
+        participant = bidspet.readParticipant(bidspet.findParticipants(path), bidspet.parseBidsName(path).get("sub"))
+    except (OSError, ValueError):
+        logging.warning("PET4D: could not read participants.tsv", exc_info=True)
+    image = sitk.ReadImage(path)
+    if image.GetDimension() != 4 or image.GetSize()[3] < 2:
+        raise ValueError(f"{os.path.basename(path)} has one volume: it is not a dynamic series")
+    count = image.GetSize()[3]
+    rows = bidspet.frameTimingRows(sidecar, count)
+    common = bidspet.seriesAttributes(path, sidecar, participant, count)
+    decayCorrected = bidspet.isDecayCorrected(sidecar)
+    if not decayCorrected:
+        common["LoadWarnings"] = "the frames are not decay corrected (BIDS ImageDecayCorrected false)"
+    units = common["Units"]
+    prefix = petseries.ATTRIBUTE_PREFIXES[petseries.DYNAMIC]
+    direction = np.asarray(image.GetDirection(), dtype=float).reshape(4, 4)[:3, :3]
+    # right handed as Slicer reads a NIfTI (a left handed series, e.g. LAS, gets its slices reversed by a CLI round
+    # trip: the motion correction would flip the frames head to foot)
+    matrix, reverse = petseries.rightHanded(
+        petseries.lpsToRasMatrix(image.GetOrigin()[:3], image.GetSpacing()[:3], direction), image.GetSize()[2])
+    ijkToRas = vtk.vtkMatrix4x4()
+    for r, row in enumerate(matrix.tolist()):
+        for c, value in enumerate(row):
+            ijkToRas.SetElement(r, c, value)
+    voxels = sitk.GetArrayViewFromImage(image)          # [t, k, j, i]
+    name = bidspet.seriesName(path, units)
+    weighting = weighting or petsettings.summedWeighting()
+    if summed is None:
+        summed = petsettings.summedVolume(petseries.DYNAMIC)
+    durations = [row["DurationS"] for row in rows]
+    weights, weightingText = petseries.summationWeights(
+        durations, [row["StartFromStudyStartS"] for row in rows], _floatOrNone(common.get("RadionuclideHalfLifeS")),
+        weighting, decayCorrected)
+    plugin = DICOMGatedDynamicPETPluginClass
+    attributes = dict(petseries.timingLists(rows))
+    attributes.update(common)
+    sequenceNode = plugin._sequence(None, name, "Time", "s", attributes, prefix)
+    indexValues = frameIndexValues(rows)
+    upper, total, weightSum = 0.0, None, 0.0
+    try:
+        for f, row in enumerate(rows):
+            if progress is not None and progress(f, count) is False:
+                raise LoadCancelled()
+            array = np.array(voxels[f][::-1] if reverse else voxels[f], dtype=np.float32)
+            upper = max(upper, float(np.percentile(array, 99.9)) if array.size else 0.0)
+            if summed:
+                weight = weights[f] if weights else 1.0
+                part = array.astype(np.float64) * weight
+                total = part if total is None else total + part
+                weightSum += weight
+            node = _importedVolume(f"{name} F{row['Frame']}", array, ijkToRas, units, prefix, common)
+            node.SetAttribute(prefix + "Frame", str(row["Frame"]))
+            for key, value in row.items():
+                if key != "Frame" and value is not None:
+                    node.SetAttribute(prefix + key, str(value))
+            plugin._addToSequence(sequenceNode, node, indexValues[f])
+    except Exception:
+        slicer.mrmlScene.RemoveNode(sequenceNode)
+        raise
+    finally:
+        del voxels
+        image = None
+    plugin._browse(None, sequenceNode, "Time", upper)
+    sequenceNode.SetAttribute(prefix + "SumWeighting", weighting)
+    sequenceNode.SetAttribute(prefix + "IndexMeaning", "seconds from the scan start to the frame middle")
+    tableNode = frameTimingTable(f"{name} frame timing", rows)
+    tableNode.SetAttribute(prefix + "SequenceNodeID", sequenceNode.GetID())
+    sequenceNode.SetAttribute(prefix + "FrameTimingTableID", tableNode.GetID())
+    summedNode = None
+    if summed and total is not None and weightSum > 0:
+        summedName = name.replace(" dynamic ", " summed ", 1)
+        array = (total / weightSum).astype(np.float32)
+        summedNode = _importedVolume(summedName, array, ijkToRas, units, prefix, common)
+        _setPetDisplay(summedNode, 0.0, float(np.percentile(array, 99.9)) if array.size else 1.0)
+        summedNode.SetAttribute(prefix + "StaticFrom", f"{count} frames summed, {weightingText}")
+        summedNode.SetAttribute(prefix + "SummedFrames", str(count))
+        summedNode.SetAttribute(prefix + "SumWeighting", weighting)
+        summedNode.SetAttribute(prefix + "DurationS", f"{sum(durations):.6g}")
+        for key, value in (("StartFromInjectionS", rows[0]["StartFromInjectionS"]),
+                           ("EndFromInjectionS", rows[-1]["EndFromInjectionS"])):
+            if value is not None:
+                summedNode.SetAttribute(prefix + key, str(value))
+        summedNode.SetAttribute(prefix + "DynamicSequence", sequenceNode.GetID())
+        sequenceNode.SetAttribute(prefix + "SummedVolumeID", summedNode.GetID())
+    logging.info(f"Dynamic PET: {count} frames loaded from {os.path.basename(path)} as '{sequenceNode.GetName()}' "
+                 f"in {units}" + (f", summed as '{summedNode.GetName()}'" if summedNode else ""))
+    return sequenceNode, summedNode
+
+
+def _importedVolume(name, array, ijkToRas, units, prefix, attributes):
+    node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", slicer.mrmlScene.GenerateUniqueName(name))
+    slicer.util.updateVolumeFromArray(node, array)
+    node.SetIJKToRASMatrix(ijkToRas)
+    node.SetAttribute("DICOM.Modality", "PT")
+    for key, value in attributes.items():
+        node.SetAttribute(prefix + key, str(value))
+    if units in UNIT_CODES:
+        setVoxelUnits(node, units)
+    return node
+
+
+def _floatOrNone(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
 def _testFolder(prefix="tmp"):
     """A temporary folder of a test, removed when Python (Slicer) exits."""
     import atexit
@@ -666,6 +795,8 @@ class DICOMGatedDynamicPETTest(ScriptedLoadableModuleTest):
         self.test_LoadWithoutSummedVolumes()
         self.setUp()
         self.test_LoadStaticLeanBodyMass()
+        self.setUp()
+        self.test_LoadBids()
 
     @staticmethod
     def _write(kind, **options):
@@ -796,6 +927,40 @@ class DICOMGatedDynamicPETTest(ScriptedLoadableModuleTest):
         self.assertTrue(slicer.modules.sequences.logic().GetFirstBrowserNodeForProxyNode(proxy))
         self.assertIsNone(proxy.GetAttribute("DynamicPET.SummedFrames"))
         self.delayDisplay("Gated and dynamic PET loaded without summed volumes")
+
+    def test_LoadBids(self):
+        """A 4D BIDS NIfTI with its sidecar and participants.tsv loads as a dynamic series with the DICOM loader's
+        timing attributes and a summed image."""
+        import SimpleITK as sitk
+        folder = os.path.join(_testFolder(prefix="bids"), "sub-07", "ses-01", "pet")
+        os.makedirs(folder)
+        frames = np.stack([np.full((4, 5, 6), 100.0 * (f + 1), dtype=np.float32) for f in range(3)])
+        image = sitk.GetImageFromArray(frames, isVector=False)          # [t, k, j, i] -> 4D image
+        image.SetSpacing((2.0, 2.0, 3.0, 1.0))
+        path = os.path.join(folder, "sub-07_ses-01_trc-UCBJ_pet.nii.gz")
+        sitk.WriteImage(image, path)
+        with open(os.path.join(folder, "sub-07_ses-01_trc-UCBJ_pet.json"), "w") as f:
+            json.dump({"FrameTimesStart": [0, 60, 180], "FrameDuration": [60, 120, 300], "Units": "Bq/mL",
+                       "TracerName": "UCB-J", "TracerRadionuclide": "C11", "ScanStart": 0, "InjectionStart": -30,
+                       "ImageDecayCorrected": True}, f)
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(folder))), "participants.tsv"),
+                  "w") as f:
+            f.write("participant_id\tage\tgender\nsub-07\t66\tFemale\n")
+        sequence, summed = loadBidsPet(path, summed=True, weighting=petseries.SUM_DURATION)
+        self.assertEqual(sequence.GetNumberOfDataNodes(), 3)
+        self.assertEqual(sequence.GetNthIndexValue(1), "120")
+        frame = sequence.GetNthDataNode(2)
+        self.assertEqual(frame.GetAttribute("DynamicPET.StartFromStudyStartS"), "180.0")
+        self.assertEqual(frame.GetAttribute("DynamicPET.StartFromInjectionS"), "210.0")
+        self.assertEqual(frame.GetAttribute("DynamicPET.DurationS"), "300.0")
+        self.assertEqual(frame.GetAttribute("DynamicPET.RadionuclideHalfLifeS"), "1220.04")
+        self.assertAlmostEqual(float(slicer.util.arrayFromVolume(frame).mean()), 300.0)
+        self.assertEqual(sequence.GetAttribute("DynamicPET.PatientAge"), "66")
+        self.assertEqual(sequence.GetAttribute("DynamicPET.PatientSex"), "F")
+        # duration weighted mean: (100 x 60 + 200 x 120 + 300 x 300) / 480
+        self.assertAlmostEqual(float(slicer.util.arrayFromVolume(summed).mean()), 250.0, places=3)
+        self.assertEqual(sequence.GetAttribute("DynamicPET.SummedVolumeID"), summed.GetID())
+        self.delayDisplay("BIDS dynamic PET loaded")
 
     def test_LoadStaticLeanBodyMass(self):
         files, expected = self._write(petseries.STATIC)   # 70 kg, 170 cm, sex O: no lean body mass

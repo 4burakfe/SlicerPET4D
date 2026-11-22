@@ -6,6 +6,7 @@ set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}.py
   ${MODULE_NAME}Lib/__init__.py
   ${MODULE_NAME}Lib/petseries.py
+  ${MODULE_NAME}Lib/bidspet.py
   ${MODULE_NAME}Lib/settings.py
   ${MODULE_NAME}Lib/dynamicviews.py
   ${MODULE_NAME}Lib/timeline.py

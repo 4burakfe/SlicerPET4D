@@ -45,6 +45,17 @@ dynamic); the counts decide only when the Series Type is missing or unknown.
   study with its gated sequence.
 - Dynamic series load in Bq/ml first, the usual unit for kinetic modelling.
 
+### Dynamic PET from a BIDS NIfTI
+
+`DICOMGatedDynamicPET.loadBidsPet(path)` (used by *Import from file...* of the Mergen Dynamic Neuro workflow) loads a
+4D PET NIfTI (e.g. `sub-01_ses-01_trc-UCBJ_pet.nii.gz` from OpenNeuro) with its BIDS `.json` sidecar as the DICOM
+loader loads a dynamic series: the sequence *"&lt;file&gt; dynamic Bq/ml"* with its browser, frame timing table and
+summed image. Frame starts and durations come from `FrameTimesStart` / `FrameDuration` (seconds from `TimeZero`; the
+study start is the first frame, the injection is `InjectionStart`), units, tracer, nuclide (half life), injected
+activity, scanner and reconstruction from the sidecar, and age, sex (`sex` or `gender`) and diagnosis from the
+dataset's `participants.tsv`. The voxels are kept as they are (no rescaling, no decay correction). The helpers are in
+`DICOMGatedDynamicPETLib/bidspet.py`.
+
 ### Incomplete series
 
 Missing frames and slices do not stop the loading; the series loads with what is there and the user is
@@ -74,7 +85,11 @@ saved at once and apply to series examined in the DICOM browser afterwards.
 | Loadable selected first, per static / gated / dynamic | SUV or Bq/ml | SUV, SUV, Bq/ml |
 | Summed volumes, gated / dynamic | on or off | on, on |
 | Dynamic PET: weight the frames by counts (simulate a static scan) | on or off | off |
+| Compress the gated / dynamic series (gzip) when saving | on or off | off |
 
+- **Compression when saving** (off by default): the volume sequences (`.seq.nrrd`) are written without gzip, so a
+  dynamic series of a few GB saves in seconds instead of minutes (the files are about 2-3 times larger). It applies
+  to every volume sequence of the scene from the next save; Slicer's Save dialog can still change it per file.
 - Every series offers the chosen SUV and Bq/ml; the other one stays in the list, unselected.
 - SUVlbm needs the patient height and sex (M / F), SUVbsa the height. Without them the series offers SUVbw,
   and the DICOM browser says why.
@@ -258,7 +273,8 @@ Details*. For a copy in another folder use the DICOM browser: right click the se
 ## Dynamic PET Motion Correction
 
 The **Dynamic PET Motion Correction** module (Nuclear Medicine > PET4D) registers every frame of a dynamic series to a
-reference with Slicer's built-in **BRAINSFit** and resamples it on its own grid with **BRAINSResample**. Pick the
+reference with the **iterative multi-resolution engine** (default, the engine of the Neuro normalization and PET to
+CT/MR Registration) or Slicer's built-in **BRAINSFit**, and resamples it on its own grid with **BRAINSResample**. Pick the
 dynamic sequence (the most recent one is picked for you); the layout opens by itself:
 
 - **Upper 2/3:** the **reference** in a large view on the left (inverted grey), and a near-square grid of small views,
@@ -307,12 +323,13 @@ buttons below it):
 | Reference frame | frame with the highest activity | the frame shown in the large view; it is kept as it is |
 | Summed image (optional) | none | register to this volume instead (e.g. the series' summed volume); then every frame is registered |
 | Resum the summed image | on | *Harden transforms* also makes a new summed image of the corrected frames |
-| Method | Rigid | Rigid, Affine or BSpline (BRAINSFit `transformType`, Mattes mutual information) |
-| Initialization | geometric centers | how the first pass starts (BRAINSFit `initializeTransformMode`): the geometric centers of the frame and the reference aligned (`useGeometryAlign`), the centers of mass (`useMoments`) or none; the second pass starts from the first |
+| Engine | Iterative multi-resolution | **Iterative**: SimpleITK, Mattes mutual information, coarse to fine from 8 mm down to *Final resolution*, inside Slicer (about a second or two per frame). Every frame starts where it is (the frames of one acquisition share the scanner's coordinates), and a frame is left where it is when moving it does not improve the match (no spurious motion on a noisy early frame). Rigid and affine passes; a **B-spline pass always runs BRAINSFit**. **BRAINSFit**: one BRAINSFit run per frame, as before |
+| Method | Rigid | Rigid, Affine or BSpline (Mattes mutual information) |
+| Initialization | geometric centers | BRAINSFit only: how the first pass starts (`initializeTransformMode`): the geometric centers of the frame and the reference aligned (`useGeometryAlign`), the centers of mass (`useMoments`) or none; the second pass starts from the first. The iterative engine always starts from the frames as they are |
 | Enable two pass | off; second pass Rigid | after the first pass, the corrected frames are summed (as the series' summed image: by duration or by counts) and every frame is registered again (Rigid, Affine or BSpline) **to that motion corrected sum**, starting from its first pass transform; a frame the second pass fails on or moves over the limit keeps its first pass result |
 | Do not register low activity frames | on, below 1 % | activity = sum of the voxels of the frame; frames below that % of the highest frame are kept as they are |
 | Limit motion | on, 200 mm | a registration that moves any point of the middle half of the volume (3 x 3 x 3 grid) further than this along R, A or S is rejected and the frame is kept |
-| Advanced | sampling 0.05, B-spline grid 5 | BRAINSFit sampling percentage and control grid |
+| Advanced | sampling 0.05, B-spline grid 5; final resolution 2 mm, quality Standard | BRAINSFit sampling percentage and control grid; the iterative engine's last level (never finer than the frame voxels) and metric samples per level (Fast / Standard / Thorough) |
 
 **Why the shift / angle rows are rigid only:** a rigid transform is exactly three shifts and three angles. An
 affine transform adds scaling and shear, so splitting it into "a rotation and a shift" is not unique, and a
@@ -328,7 +345,8 @@ Under *Register frames*:
   this voxel size* with a voxel size along i, j, k over the same field of view), the **resample method** (linear,
   nearest neighbour, cubic) and **Overwrite**, **Save separately** or **Cancel**. *Overwrite* puts the corrected
   frames into the series itself (and, with *Resum the summed image*, sums its summed image again in place), with the
-  motion on every frame and a motion table; *Revert changes* puts the frames back. *Save separately* makes a new series *"&lt;series&gt; motion corrected"* with **every frame**:
+  motion on every frame and a motion table; it **cannot be undone** (the frames as they were are not kept in memory,
+  a whole copy of the series; load the series again to start over). *Save separately* makes a new series *"&lt;series&gt; motion corrected"* with **every frame**:
   the corrected image of each registered frame, and the frames that were not registered (reference, low activity,
   over the limit, failed) as they were, so the new series has the same frames and times as the original. It gets its
   own browser and current frame volume, a table *"&lt;series&gt; motion"* with the status, shift and angles of every
@@ -337,8 +355,8 @@ Under *Register frames*:
   tag says so), with the attributes and display of the old summed image. The new series points to it (`DynamicPET.SummedVolumeID`). Every frame carries
   `DynamicPET.MotionCorrection.Status` (and `ShiftRASMm` / `AnglesRASDeg` for rigid). The module then shows the new
   series. Save the scene to keep it.
-- **Revert changes** drops a registration that is not hardened yet; after *Overwrite* it puts the frames and the
-  summed image back, after *Save separately* it removes the new series, its table and summed image and goes back to
+- **Revert changes** drops a registration that is not hardened yet; after *Overwrite* there is nothing to revert
+  (no copy is kept), after *Save separately* it removes the new series, its table and summed image and goes back to
   the original series (until another series or reference is picked, or the scene is closed).
 - **Export to DICOM...** writes the selected series (after *Harden transforms*: the motion corrected one) as a new
   DICOM series in the study of the original and adds it to the DICOM browser (see *DICOM export* above).
@@ -349,13 +367,13 @@ with the registration. The timeline can also be closed with its own close button
 ## Dynamic PET to CT/MR Registration
 
 The **Dynamic PET to CT/MR Registration** module (Nuclear Medicine > PET4D) registers a dynamic PET series to a CT or MR with
-**BRAINSFit**. One reference image of the series is registered and the same transform moves **every frame and the
+the **iterative multi-resolution engine** (default, rigid) or **BRAINSFit**. One reference image of the series is registered and the same transform moves **every frame and the
 summed image** of the series.
 
 - **Dynamic sequence** (the most recent one is picked), **Reference frame** (the series' summed image when it has one,
   else the frame with the highest activity; any frame can be picked) and **CT / MR** (a CT or MR loaded from DICOM is
   picked for you).
-- **Method:** **BRAINSFit (steps)** (default, below) or **Iterative multi-resolution**. The iterative one is the
+- **Method:** **Iterative multi-resolution** (default) or **BRAINSFit (steps)** (below). The iterative one is the
   SimpleITK engine of EasyReg (Radioembolization Dosimetry): a rigid (or affine) Mattes mutual information fit over a
   coarse-to-fine pyramid, **rigid only by default** (the PET and the CT/MR are the same patient); *Then deformable*
   adds B-spline passes from coarse to fine (grid 50 mm by default); each pass is kept only
@@ -401,8 +419,8 @@ summed image** of the series.
   *"&lt;summed&gt; registered"*) or **Cancel**. A B-spline is turned into a displacement grid once, so every frame is
   resampled the same way. The frames carry `DynamicPET.Registration.Fixed`, `Transform`, `Interpolation` and
   `VoxelSizeMm`.
-- **Revert changes** drops a registration that is not hardened yet; after *Overwrite* it puts the series back, after
-  *Save separately* it removes the new series (until another series is picked or the scene is closed).
+- **Revert changes** drops a registration that is not hardened yet; *Overwrite* cannot be undone (the series as it
+  was is not kept in memory), after *Save separately* it removes the new series (until another series is picked or the scene is closed).
 
 ## Dynamic PET Modeling
 
@@ -429,6 +447,7 @@ The **Dynamic PET Modeling** module (Nuclear Medicine > PET4D) fits kinetic mode
   | Patlak plot | plasma | Ki (slope), V0 (intercept), t* |
   | Logan plot | plasma | VT (slope), intercept, t* |
   | SRTM | reference | R1, k2, k2' = k2/R1, BPnd |
+  | SRTM2 (k2' fixed) | reference | R1, BPnd; k2 = R1 k2'; k2' given or automatic |
   | Logan plot (reference) | reference | DVR (slope), BPnd = DVR - 1, t*; optional reference k2' |
   | SUVR | reference | SUVR over a time window (default the last 30 min), BPnd = SUVR - 1 |
 
@@ -439,15 +458,24 @@ The **Dynamic PET Modeling** module (Nuclear Medicine > PET4D) fits kinetic mode
   **Weighting:** frame duration (default), uniform, or duration / activity.
   **BPnd is kept between 0 and 100** in every model, region fits and maps (SRTM's BPnd bounds are 0 and 100; a
   BPnd from a ratio or a slope outside that range is set to the limit, with a note in the *Warnings* column).
+- **SRTM2** (Wu & Carson 2002): SRTM with the reference's efflux rate **k2'** the same for every region, so only R1
+  and BPnd are fitted. When the target curve runs almost parallel to the reference, SRTM has two nearly equal
+  solutions (a real binding, or k2 going to 0 with BPnd at its bound of 100) and the regions' k2' scatter; SRTM2
+  removes that. **k2'** is typed in, or **automatic** (0): SRTM is fitted to every segment first and k2' is the
+  voxel-weighted median k2' of the good fits (R² at least 0.8, no parameter at a bound, BPnd inside 0-100); the
+  value and the number of fits used are shown under the results. The voxel maps use the same k2' (basis functions).
 - **t\*** (Patlak, Logan): **20 min** by default, or **automatic**: the earliest t\* from which the line fits
   every later point within a maximum relative error (10 %). The frames whose middle is at or after t\* are used.
 - **Fit metrics:** R², RMSE, NRMSE (RMSE / mean of the data) and AIC (n ln(WSS/n) + 2p); for Patlak / Logan those of
   the straight line.
 - **Preview (target)** fits the target only; **Fit all segments** fits every segment but the reference into the
-  results table, and also makes a **table node** *"&lt;series&gt; &lt;method&gt; results"* in the scene.
+  results table, and also makes a **table node** *"&lt;series&gt; &lt;method&gt; results"* in the scene, and a
+  **TAC table** *"&lt;series&gt; &lt;method&gt; TACs"* (frame start / end / middle in minutes, every segment's mean and
+  its fitted curve), so saving the scene keeps the curves.
   **Export CSV** saves the results and, next to them, *&lt;name&gt;_TACs.csv* with every curve and fit.
 - **Voxel-wise calculation:** parametric maps for **1TC** (K1, k2, vB, VT, basis functions), **Patlak** (Ki, V0),
-  **Logan** (VT), **Logan reference** (DVR, BPnd), **SRTM** (BPnd, R1, k2, basis functions, Gunn 1997) and **SUVR**,
+  **Logan** (VT), **Logan reference** (DVR, BPnd), **SRTM** (BPnd, R1, k2, basis functions, Gunn 1997), **SRTM2**
+  (BPnd, R1, k2) and **SUVR**,
   as new volumes on the PET grid. Voxels below a percentage of the 99.9th percentile of the mean activity
   (*Background threshold*, **0 % by default**: a percentage of the maximum drops a low-uptake cortex next to a hot
   striatum, e.g. with [18F]fallypride), voxels with no activity, or voxels outside the segments when asked, are 0.
@@ -467,6 +495,14 @@ The **Dynamic PET Modeling** module (Nuclear Medicine > PET4D) fits kinetic mode
   result (after *Fit all segments*) on the summed image, not only the target and the reference. The segments are
   drawn as **outlines only** on the summed image (fill opacity 0; restored when the layout closes). **Show all segments
   in the curves** (on by default) draws the other segments' TACs faintly; off, only the target and the reference.
+  **Show segments** (on by default) hides or shows the segments on the summed image.
+  **Mouse over** the summed image: the bottom left of the view names the segment under the cursor (or the
+  reference) with its results (e.g. BPnd, R1, k2, R²) and the value of the map shown there.
+- **Saved scenes:** the last fit (its settings: model, input, time zero, weighting, parameters, t*, k2', window,
+  target and reference) is kept in the module's parameter node with its series, segmentation, tables and the map
+  shown. When the scene is loaded, the first time the module (or the Mergen Modeling step) shows that series and
+  segmentation the settings come back and the fit is made again: the TACs, the plot, the results table of the dock,
+  the scene's results and TAC tables (updated in place, no second copy) and the map in the large view.
 
 The models are in `DICOMGatedDynamicPETLib/kinetics.py` (numpy only) and the module's logic works without the panel,
 so other modules and scripts can use them:
@@ -557,6 +593,7 @@ DICOMGatedDynamicPET/
     frameedit.py                   Review/Edit frame editing: merge / split / remove / add, series comparison and
                                    decay alignment, timing of the saved series, undo (numpy, no Slicer imports)
     dicomexport.py                 DICOM export of a dynamic series (pydicom + numpy, no Slicer imports)
+    bidspet.py                     BIDS PET import: frame timing and attributes from the .json sidecar (no Slicer imports)
     motioncorrection.py            Motion Correction: low activity frames, rigid shift / angles, motion limit (numpy)
     registration.py                Registration: steps, transform summary, checkerboard, Harden grid, layout (numpy)
     resampling.py                  voxels resampled onto another grid through a (B-spline) transform (VTK + numpy)

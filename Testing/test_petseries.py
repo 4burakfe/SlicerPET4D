@@ -442,3 +442,15 @@ def test_injection_time_alone_before_midnight():
     assert not suv["problems"] and suv["InjectionTime"] == "2026-01-01T23:30:00"
     assert abs(suv["suvScale"] - reference) < 1e-9 * reference
     assert ps.acquisitionInfo(datasets)["InjectionToScanStartS"] == "3600"
+
+
+def test_right_handed():
+    """A left handed volume (a NIfTI in LAS) made right handed as Slicer does: slices reversed, same world points."""
+    m = np.array([[-1.028, 0, 0, 184.663], [0, 1.028, 0, 32.796], [0, 0, 2.027, -576.159], [0, 0, 0, 1]])
+    out, reverse = ps.rightHanded(m, 109)
+    assert reverse and np.linalg.det(out[:3, :3]) > 0
+    for k in (0, 50, 108):          # slice k of the original is slice 108 - k of the reversed array
+        point = m @ [3, 7, k, 1]
+        assert np.allclose(out @ [3, 7, 108 - k, 1], point)
+    same, reverse = ps.rightHanded(out, 109)
+    assert not reverse and np.allclose(same, out)

@@ -49,9 +49,10 @@ SAVE_SEPARATELY = "separate"            # Harden makes a new series next to the 
 # or affine stage, then iterative B-spline passes (coarse to fine control points), at a working resolution of a few mm
 ENGINE_BRAINSFIT = "brainsfit"
 ENGINE_ITERATIVE = "iterative"
-ENGINES = (("BRAINSFit (steps)", ENGINE_BRAINSFIT),
-           ("Iterative multi-resolution (linear, then optional deformable)", ENGINE_ITERATIVE))
-DEFAULT_ENGINE = ENGINE_BRAINSFIT
+ENGINES = (("Iterative multi-resolution (linear, then optional deformable)", ENGINE_ITERATIVE),
+           ("BRAINSFit (steps)", ENGINE_BRAINSFIT))
+# the PET to the same patient's CT/MR: iterative rigid by default (fast, little memory); BRAINSFit stays selectable
+DEFAULT_ENGINE = ENGINE_ITERATIVE
 ITERATIVE_LINEAR_TYPES = ("Rigid", "Affine")
 DEFAULT_ITERATIVE_LINEAR = "Rigid"
 DEFAULT_ITERATIVE_DEFORMABLE = False   # same patient: rigid only; the Neuro normalization turns it on

@@ -2,8 +2,9 @@
 Dynamic PET Motion Correction (3D Slicer module)
 
 Registers every frame of a dynamic PET sequence (as loaded by the DICOM Gated / Dynamic PET plugin) to a reference
-with Slicer's BRAINSFit (rigid, affine or B-spline, optionally a second pass), and resamples it with BRAINSResample
-on its own grid.
+(rigid, affine or B-spline, optionally a second pass) with the iterative multi-resolution engine (sitkreg, default;
+rigid and affine) or Slicer's BRAINSFit (also every B-spline pass), and resamples it with BRAINSResample on its own
+grid.
 
 Layout, like Review/Edit:
     upper 2/3   the reference in a large view on the left (inverted grey) and a near-square grid of small views on
@@ -39,6 +40,7 @@ if globals().get("__file__") and _MODULE_DIR not in sys.path:
 from DICOMGatedDynamicPETLib import colormaps, dynamicviews  # noqa: E402
 from DICOMGatedDynamicPETLib import motioncorrection as mc  # noqa: E402
 from DICOMGatedDynamicPETLib import registration, resampling  # noqa: E402
+from DICOMGatedDynamicPETLib import sitkreg as SR  # noqa: E402
 from DICOMGatedDynamicPETLib.hardendialog import hardenDialog  # noqa: E402
 from DICOMGatedDynamicPETLib.motionplot import MotionPlot  # noqa: E402
 from DICOMGatedDynamicPETLib.timeline import FrameTimeline  # noqa: E402
@@ -73,13 +75,16 @@ class DynamicPETMotionCorrection(ScriptedLoadableModule):
         parent.dependencies = []
         parent.contributors = ["Burak Demir"]
         parent.helpText = (
-            "Frame-by-frame motion correction of a dynamic PET series with BRAINSFit (rigid, affine or B-spline, "
-            "optionally two passes). Pick the dynamic sequence and the reference frame (or a summed image): every "
-            "frame is shown in color over the reference in inverted grey. Register, review the corrected frames "
-            "and the detected shift / angles on the timeline (rigid), then save the corrected series.")
-        parent.acknowledgementText = ("Part of the PET4D extension. Registration by BRAINSFit "
-                                      "(Johnson HJ et al., BRAINSFit: Mutual Information Rigid Registrations of "
-                                      "Whole-Brain 3D Images, Using the Insight Toolkit, Insight Journal 2007).")
+            "Frame-by-frame motion correction of a dynamic PET series (rigid, affine or B-spline, optionally two "
+            "passes) with the iterative multi-resolution engine (default) or BRAINSFit. Pick the dynamic sequence "
+            "and the reference frame (or a summed image): every frame is shown in color over the reference in "
+            "inverted grey. Register, review the corrected frames and the detected shift / angles on the timeline "
+            "(rigid), then save the corrected series.")
+        parent.acknowledgementText = ("Part of the PET4D extension. Iterative engine: SimpleITK (Lowekamp BC et al., "
+                                      "Front Neuroinform 2013), Mattes mutual information (Mattes D et al., IEEE TMI "
+                                      "2003). BRAINSFit (Johnson HJ et al., BRAINSFit: Mutual Information Rigid "
+                                      "Registrations of Whole-Brain 3D Images, Using the Insight Toolkit, Insight "
+                                      "Journal 2007).")
 
 
 # ---------------------------------------------------------------------------
@@ -92,8 +97,13 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
                                  the first, starting from it
         skipLowActivity, lowActivityPercent    frames below that % of the highest frame activity are kept
         limitMotion, maxMotionMm    a registration moving more than that along R, A or S is rejected
+        engine               mc.ENGINE_ITERATIVE (default: sitkreg for the rigid / affine passes, BRAINSFit for a
+                             B-spline pass) or mc.ENGINE_BRAINSFIT (every pass)
+        iterativeSpacingMm, iterativeQuality    iterative engine: last level (never finer than the frame voxels) and
+                             metric samples per level
         initialization       BRAINSFit initializeTransformMode of the first pass (mc.INITIALIZATIONS; default
-                             useGeometryAlign: the centers of the frame and the reference are aligned first)
+                             useGeometryAlign: the centers of the frame and the reference are aligned first); the
+                             iterative engine starts every frame where it is
         samplingPercentage, bsplineGrid    BRAINSFit details
     """
 
@@ -103,7 +113,9 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
                 "skipLowActivity": True, "lowActivityPercent": mc.DEFAULT_LOW_ACTIVITY_PERCENT,
                 "limitMotion": True, "maxMotionMm": mc.DEFAULT_MAX_MOTION_MM,
                 "samplingPercentage": mc.DEFAULT_SAMPLING, "bsplineGrid": mc.DEFAULT_BSPLINE_GRID,
-                "initialization": mc.DEFAULT_INITIALIZATION}
+                "initialization": mc.DEFAULT_INITIALIZATION, "engine": mc.DEFAULT_ENGINE,
+                "iterativeSpacingMm": mc.DEFAULT_ITERATIVE_SPACING_MM,
+                "iterativeQuality": mc.DEFAULT_ITERATIVE_QUALITY}
 
     @staticmethod
     def frameArray(sequenceNode, index):
@@ -148,8 +160,13 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
         finally:
             slicer.mrmlScene.RemoveNode(cliNode)
 
-    def registerPass(self, fixed, moving, transformType, settings, initialTransform=None):
-        """One BRAINSFit run; returns the output transform node (moving -> fixed, as BRAINSFit gives it)."""
+    def registerPass(self, fixed, moving, transformType, settings, initialTransform=None, progress=None):
+        """One registration of moving to fixed; returns the output transform node (moving -> fixed, as BRAINSFit
+        gives it). With settings["engine"] mc.ENGINE_ITERATIVE a rigid / affine pass runs the iterative engine
+        (registerPassIterative; progress(text) returning False stops it with SR.RegistrationCancelled), anything
+        else one BRAINSFit run."""
+        if mc.passEngine(settings.get("engine", mc.DEFAULT_ENGINE), transformType) == mc.ENGINE_ITERATIVE:
+            return self.registerPassIterative(fixed, moving, transformType, settings, initialTransform, progress)
         output = self._transformNode(transformType, f"MC {transformType}")
         parameters = {
             "fixedVolume": fixed.GetID(),
@@ -179,12 +196,62 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
             raise
         return output
 
+    def registerPassIterative(self, fixed, moving, transformType, settings, initialTransform=None, progress=None):
+        """One rigid / affine run of the iterative engine (sitkreg), both images functional: the frame starts where it
+        is (or from initialTransform, a linear transform node of an earlier pass), the pyramid starts at
+        mc.ITERATIVE_COARSEST_MM, and the start position is kept when the result does not improve the match (a noisy
+        frame is not moved for nothing). Returns a linear transform node with the same direction as BRAINSFit's
+        (to parent: moving -> fixed)."""
+        if not SR.sitkAvailable():
+            raise RuntimeError("SimpleITK is not available in this Slicer.")
+        defaults = self.defaultSettings()
+        get = lambda key: settings.get(key, defaults[key])  # noqa: E731
+        fixedMatrix, movingMatrix = _ijkToRas(fixed), _ijkToRas(moving)
+        spacing = mc.iterativeSpacing(get("iterativeSpacingMm"), np.linalg.norm(movingMatrix[:3, :3], axis=0))
+        images = (SR.ImageInput(slicer.util.arrayFromVolume(fixed), fixedMatrix, SR.KIND_FUNCTIONAL),
+                  SR.ImageInput(slicer.util.arrayFromVolume(moving), movingMatrix, SR.KIND_FUNCTIONAL))
+        initial = None
+        if initialTransform is not None:
+            matrix = vtk.vtkMatrix4x4()
+            initialTransform.GetMatrixTransformToParent(matrix)
+            initial = slicer.util.arrayFromVTKMatrix(matrix)
+        state = {"cancelled": False}
+
+        def report(text):
+            if progress is not None and progress(text) is False:
+                state["cancelled"] = True
+
+        output = SR.register(images[0], images[1], initial, SR.AFFINE if transformType == "Affine" else SR.RIGID,
+                             spacing, get("iterativeQuality"), None, SR.INIT_CURRENT, progress=report,
+                             isCancelled=lambda: state["cancelled"], coarsestMm=mc.ITERATIVE_COARSEST_MM)
+        if output["notes"]:
+            logging.info(f"Motion correction of '{moving.GetName()}' (iterative {transformType.lower()}): "
+                         + " ".join(output["notes"]))
+        node = self._transformNode(transformType, f"MC {transformType}")
+        node.SetMatrixTransformToParent(slicer.util.vtkMatrixFromArray(np.asarray(output["matrix"], dtype=float)))
+        return node
+
     def resample(self, moving, transformNode, output):
         """moving resampled through the transform on its own grid, into output (float)."""
         self._runCli(slicer.modules.brainsresample, {
             "inputVolume": moving.GetID(), "referenceVolume": moving.GetID(), "outputVolume": output.GetID(),
             "pixelType": "float", "warpTransform": transformNode.GetID(), "interpolationMode": "Linear",
             "defaultValue": 0.0})
+        self.onGridOf(output, moving)
+
+    @staticmethod
+    def onGridOf(output, source):
+        """output put voxel for voxel on the grid of source when its geometry differs: Slicer reads a left handed CLI
+        output (a frame of a left handed series, e.g. a NIfTI in LAS) with its slices reversed
+        (SetIJKCoordinateSystemToRightHanded), and its voxels go into a frame with the geometry of source."""
+        outputMatrix, sourceMatrix = _ijkToRas(output), _ijkToRas(source)
+        shape = slicer.util.arrayFromVolume(source).shape
+        if np.allclose(outputMatrix, sourceMatrix, atol=1e-4) and slicer.util.arrayFromVolume(output).shape == shape:
+            return
+        array = SR.resampleOnto(slicer.util.arrayFromVolume(output), outputMatrix, shape, sourceMatrix, order=1,
+                                mode="nearest")
+        slicer.util.updateVolumeFromArray(output, np.asarray(array, dtype=np.float32))
+        output.SetIJKToRASMatrix(slicer.util.vtkMatrixFromArray(sourceMatrix))
 
     @staticmethod
     def motionMatrix(transformNode):
@@ -250,8 +317,8 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
             # --- first pass: to the reference
             for i in range(count):
                 result = results[i]
-                if progress is not None and progress(i, total, f"Frame {i + 1} of {count}"
-                                                     + (" (first pass)" if twoPass else "")) is False:
+                frameText = f"Frame {i + 1} of {count}" + (" (first pass)" if twoPass else "")
+                if progress is not None and progress(i, total, frameText) is False:
                     stopped = True
                     break
                 if i == referenceFrame:
@@ -269,12 +336,16 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
                 self.shareVoxels(moving, sequenceNode.GetNthDataNode(i))
                 transform = None
                 try:
-                    transform = self.registerPass(referenceVolume, moving, types[0], settings)
+                    transform = self.registerPass(referenceVolume, moving, types[0], settings,
+                                                  progress=self._frameProgress(progress, i, total, frameText))
                     if self._correctFrame(result, transform, moving, resampled, points, center, limit, rigidRows) \
                             and twoPass:
                         addToSum(i, slicer.util.arrayFromVolume(resampled))
                         firstPass[i] = transform
                         transform = None
+                except SR.RegistrationCancelled:
+                    stopped = True
+                    break
                 except Exception as error:
                     logging.exception(f"Motion correction of frame {i + 1} failed")
                     result.update(status=mc.FAILED, message=str(error), shift=None, angles=None, image=None)
@@ -292,22 +363,34 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
                 summed["total"] = None
                 for i in range(count):
                     result = results[i]
-                    if progress is not None and progress(count + i, total,
-                                                         f"Frame {i + 1} of {count} (second pass)") is False:
+                    frameText = f"Frame {i + 1} of {count} (second pass)"
+                    if progress is not None and progress(count + i, total, frameText) is False:
                         break
                     if result["status"] in (mc.REFERENCE, mc.LOW_ACTIVITY, mc.NOT_RUN):
                         continue
                     self.shareVoxels(moving, sequenceNode.GetNthDataNode(i))
-                    self._secondPass(result, target, moving, resampled, types[1], settings, firstPass.get(i),
-                                     points, center, limit, rigidRows and rowsPass == 1)
+                    try:
+                        self._secondPass(result, target, moving, resampled, types[1], settings, firstPass.get(i),
+                                         points, center, limit, rigidRows and rowsPass == 1,
+                                         self._frameProgress(progress, count + i, total, frameText))
+                    except SR.RegistrationCancelled:
+                        break
         finally:
             for node in [moving, resampled, target] + list(firstPass.values()):
                 if node is not None:
                     slicer.mrmlScene.RemoveNode(node)
-        logging.info(f"Dynamic PET motion correction of '{sequenceNode.GetName()}' "
-                     f"({mc.methodText(settings['method'], settings['twoPass'], settings['secondMethod'])}): "
+        method = mc.methodText(settings["method"], settings["twoPass"], settings["secondMethod"],
+                               settings.get("engine", mc.DEFAULT_ENGINE))
+        logging.info(f"Dynamic PET motion correction of '{sequenceNode.GetName()}' ({method}): "
                      + mc.summaryText([r["status"] for r in results]))
         return results
+
+    @staticmethod
+    def _frameProgress(progress, index, total, frameText):
+        """progress(text) of one registration (the iterative engine's levels and iterations) for registerPass."""
+        if progress is None:
+            return None
+        return lambda text: progress(index, total, f"{frameText}: {text}")
 
     def _correctFrame(self, result, transform, moving, resampled, points, center, limit, rows):
         """Check the transform against the motion limit and resample the frame through it into result (rows: also
@@ -327,14 +410,14 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
         return True
 
     def _secondPass(self, result, target, moving, resampled, transformType, settings, initial, points, center, limit,
-                    rows):
+                    rows, progress=None):
         """Second pass of one frame to the first pass sum, into result; a first pass result is kept when the second
-        pass fails or goes over the limit."""
+        pass fails or goes over the limit. A stop (SR.RegistrationCancelled) is passed on."""
         firstOk = result["status"] == mc.REGISTERED
         second = {"status": mc.NOT_RUN, "shift": None, "angles": None, "message": "", "image": None}
         transform = None
         try:
-            transform = self.registerPass(target, moving, transformType, settings, initial)
+            transform = self.registerPass(target, moving, transformType, settings, initial, progress)
             if self._correctFrame(second, transform, moving, resampled, points, center, limit, rows):
                 if rows:
                     result["shift"], result["angles"] = second["shift"], second["angles"]
@@ -347,6 +430,8 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
                 result.update(status=mc.OVER_LIMIT, image=None, message=second["message"])
                 if rows:
                     result["shift"], result["angles"] = second["shift"], second["angles"]
+        except SR.RegistrationCancelled:
+            raise
         except Exception as error:
             logging.exception("Second pass of motion correction failed")
             if firstOk:
@@ -401,7 +486,8 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
         are (removeOriginals() removes them). grid: None (the frames keep their voxels) or hardenGrid() (every
         frame resampled onto that voxel size). Returns (undo record for revert(), new sequence, table, new
         summed)."""
-        method = mc.methodText(settings["method"], settings["twoPass"], settings["secondMethod"])
+        method = mc.methodText(settings["method"], settings["twoPass"], settings["secondMethod"],
+                               settings.get("engine", mc.DEFAULT_ENGINE))
         scene = slicer.mrmlScene
         name = scene.GenerateUniqueName(self.correctedName(sequenceNode.GetName()))
         corrected = scene.AddNewNodeByClass("vtkMRMLSequenceNode", name)
@@ -464,7 +550,8 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
         and, with resum, the summed image (summedSource, default: the sequence's own) is summed again from the
         corrected frames in place (a new one when the series has none). Returns (undo record for revert(), table,
         summed)."""
-        method = mc.methodText(settings["method"], settings["twoPass"], settings["secondMethod"])
+        method = mc.methodText(settings["method"], settings["twoPass"], settings["secondMethod"],
+                               settings.get("engine", mc.DEFAULT_ENGINE))
         count = sequenceNode.GetNumberOfDataNodes()
         resamplers = {}
         nodes, images = [], []
@@ -776,6 +863,13 @@ class DynamicPETMotionCorrectionLogic(ScriptedLoadableModuleLogic):
                     sh.SetItemParent(item, parent)
         except Exception:
             logging.warning("Could not place the motion corrected series in the subject hierarchy", exc_info=True)
+
+
+def _ijkToRas(volumeNode):
+    """IJK-to-RAS matrix (4x4 numpy) of a volume."""
+    matrix = vtk.vtkMatrix4x4()
+    volumeNode.GetIJKToRASMatrix(matrix)
+    return slicer.util.arrayFromVTKMatrix(matrix)
 
 
 def _setPetDisplay(volumeNode, upper):
@@ -1525,13 +1619,23 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
         self.layout.addWidget(viewBox)
 
         # --- registration
-        regBox = qt.QGroupBox("Registration (BRAINSFit)")
+        regBox = qt.QGroupBox("Registration")
         reg = qt.QFormLayout(regBox)
         # the settings fold away (closed at start) so the panel shows the buttons; Advanced is inside
         settingsBox = ctk.ctkCollapsibleButton()
         settingsBox.text = "Registration settings"
         settingsBox.collapsed = True
         settingsForm = qt.QFormLayout(settingsBox)
+        self.engineCombo = qt.QComboBox()
+        for title, engine in mc.ENGINES:
+            self.engineCombo.addItem(title, engine)
+        self.engineCombo.setCurrentIndex(self.engineCombo.findData(mc.DEFAULT_ENGINE))
+        self.engineCombo.toolTip = (
+            "Iterative multi-resolution (default): the engine of the Neuro normalization and PET to CT/MR "
+            "Registration (SimpleITK, Mattes mutual information, coarse to fine from 8 mm), run inside Slicer. Every "
+            "frame starts where it is, and a frame is left where it is when moving it does not improve the match. "
+            "BRAINSFit: Slicer's BRAINSFit module, one run per frame. B-spline passes always use BRAINSFit.")
+        settingsForm.addRow("Engine:", self.engineCombo)
         self.methodCombo = qt.QComboBox()
         for name in mc.METHODS:
             self.methodCombo.addItem(name)
@@ -1547,7 +1651,8 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
             "How the first pass starts (BRAINSFit initialization): geometric centers aligns the centers of the "
             "frame and the reference volumes before registering (needed when a frame comes from another "
             "acquisition, e.g. added in Review/Edit); centers of mass aligns the activity; none starts from the "
-            "frames as they are. The second pass starts from the first.")
+            "frames as they are. The second pass starts from the first. The iterative engine always starts from the "
+            "frames as they are (BRAINSFit only: a B-spline first pass with the iterative engine uses it too).")
         settingsForm.addRow("Initialization:", self.initializationCombo)
         self.twoPassCheck = qt.QCheckBox("Enable two pass")
         self.twoPassCheck.checked = False
@@ -1615,6 +1720,20 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
         self.gridSpin.value = mc.DEFAULT_BSPLINE_GRID
         self.gridSpin.toolTip = "B-spline control grid size along each axis"
         advancedForm.addRow("B-spline grid:", self.gridSpin)
+        self.iterativeSpacingCombo = qt.QComboBox()
+        for title, mm in SR.FINAL_SPACING_CHOICES:
+            self.iterativeSpacingCombo.addItem(title.split(" (")[0], mm)
+        self.iterativeSpacingCombo.setCurrentIndex(
+            self.iterativeSpacingCombo.findData(mc.DEFAULT_ITERATIVE_SPACING_MM))
+        self.iterativeSpacingCombo.toolTip = ("Iterative engine: voxel size of the last level (the frames are averaged "
+                                              "down to it); never finer than the frame voxels")
+        advancedForm.addRow("Final resolution (iterative):", self.iterativeSpacingCombo)
+        self.iterativeQualityCombo = qt.QComboBox()
+        for name in SR.QUALITY_SAMPLES:
+            self.iterativeQualityCombo.addItem(name, name)
+        self.iterativeQualityCombo.setCurrentIndex(self.iterativeQualityCombo.findData(mc.DEFAULT_ITERATIVE_QUALITY))
+        self.iterativeQualityCombo.toolTip = "Iterative engine: number of sample points of the metric per level"
+        advancedForm.addRow("Quality (iterative):", self.iterativeQualityCombo)
         settingsForm.addRow(advanced)
         reg.addRow(settingsBox)
         self.rowsNote = qt.QLabel()
@@ -1624,9 +1743,9 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
         self.registerButton.toolTip = "Register every frame to the reference and show the corrected frames"
         reg.addRow(self.registerButton)
         self.revertButton = dynamicviews.colorButton(qt.QPushButton("Revert changes"), "revert")
-        self.revertButton.toolTip = ("Before hardening: drop the registration. After hardening: put the overwritten "
-                                     "frames and summed image back, or remove the new motion corrected series, its "
-                                     "table and summed image, and go back to the original series.")
+        self.revertButton.toolTip = ("Before hardening: drop the registration. After Save separately: remove the new "
+                                     "motion corrected series, its table and summed image, and go back to the "
+                                     "original series. Overwrite cannot be undone (no copy is kept in memory).")
         self.revertButton.enabled = False
         self.hardenButton = dynamicviews.colorButton(qt.QPushButton("Harden transforms"), "harden")
         self.hardenButton.toolTip = ("Make the motion corrected series: every frame, corrected or (when it was not "
@@ -1665,6 +1784,7 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
         self.timelineCheck.connect("toggled(bool)", self.onPanelsToggled)
         self.openButton.connect("clicked()", self.onOpen)
         self.closeButton.connect("clicked()", self.onClose)
+        self.engineCombo.connect("currentIndexChanged(int)", self.onMethodChanged)
         self.methodCombo.connect("currentIndexChanged(int)", self.onMethodChanged)
         self.twoPassCheck.connect("toggled(bool)", self.onMethodChanged)
         self.secondMethodCombo.connect("currentIndexChanged(int)", self.onMethodChanged)
@@ -1691,12 +1811,25 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
                 "limitMotion": self.limitCheck.checked, "maxMotionMm": self.limitSpin.value,
                 "samplingPercentage": self.samplingSpin.value, "bsplineGrid": self.gridSpin.value,
                 "initialization": self.initializationCombo.itemData(self.initializationCombo.currentIndex) or
-                mc.DEFAULT_INITIALIZATION}
+                mc.DEFAULT_INITIALIZATION,
+                "engine": self.engineCombo.itemData(self.engineCombo.currentIndex) or mc.DEFAULT_ENGINE,
+                "iterativeSpacingMm": float(self.iterativeSpacingCombo.itemData(
+                    self.iterativeSpacingCombo.currentIndex) or mc.DEFAULT_ITERATIVE_SPACING_MM),
+                "iterativeQuality": self.iterativeQualityCombo.itemData(self.iterativeQualityCombo.currentIndex) or
+                mc.DEFAULT_ITERATIVE_QUALITY}
 
     def onMethodChanged(self, *args):
         method = self.methodCombo.currentText
         self.twoPassCheck.enabled = method != "BSpline"
         self.secondMethodCombo.enabled = self.twoPassCheck.checked and method != "BSpline"
+        # the options of the engines that will run: BRAINSFit for its engine and every B-spline pass
+        engine = self.engineCombo.itemData(self.engineCombo.currentIndex) or mc.DEFAULT_ENGINE
+        types = mc.transformTypes(method, self.twoPassCheck.checked, self.secondMethodCombo.currentText)
+        engines = [mc.passEngine(engine, t) for t in types]
+        self.initializationCombo.enabled = engines[0] == mc.ENGINE_BRAINSFIT
+        self.samplingSpin.enabled = mc.ENGINE_BRAINSFIT in engines
+        self.gridSpin.enabled = "BSpline" in types
+        self.iterativeSpacingCombo.enabled = self.iterativeQualityCombo.enabled = mc.ENGINE_ITERATIVE in engines
         if mc.showsMotionRows(method):
             self.rowsNote.text = ("The timeline shows each frame's shift (mm) and angles (deg)"
                                   + ("." if not self.twoPassCheck.checked or self.secondMethodCombo.currentText ==
@@ -1932,6 +2065,16 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
         if getattr(self, "session", None) is not None:
             self.session.setResults(None, False)
 
+    def releaseUndo(self):
+        """Forget the Revert record of the last Harden (Save separately: removing the new series). Called when a later
+        step (e.g. the Neuro workflow's registration or normalization) changed the series, where Revert would mix the
+        two. True when there was one."""
+        if self.undo is None:
+            return False
+        self.undo = None
+        self._updateButtons()
+        return True
+
     def _updateButtons(self):
         pending = bool(self.results) and not self.hardened
         self.hardenButton.enabled = pending and any(r["status"] == mc.REGISTERED for r in self.results)
@@ -1974,7 +2117,8 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
         self.results, self.resultsSettings, self.undo, self.hardened = results, settings, None, False
         self.session.setResults(results, mc.showsMotionRows(settings["method"]))
         self._updateButtons()
-        method = mc.methodText(settings["method"], settings["twoPass"], settings["secondMethod"])
+        method = mc.methodText(settings["method"], settings["twoPass"], settings["secondMethod"],
+                               settings.get("engine", mc.DEFAULT_ENGINE))
         self.resultLabel.text = (f"{method} to {self.session.referenceText}: "
                                  f"{mc.summaryText([r['status'] for r in results])}.")
         if any(r["status"] == mc.NOT_RUN for r in results):
@@ -1996,9 +2140,9 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
                 f"{len(results) - changed} frame(s) as they are (reference, low activity, ...)"
                 + (", and the summed image summed again" if resum else "") + ".\n\n"
                 "Overwrite replaces the frames" + (" and the summed image" if resum and summedSource else "")
-                + " of the series (Revert changes puts them back until you pick another series or reference, or "
-                "close the scene). Save separately makes a new motion corrected series next to the original. Save "
-                "the scene to keep the result.")
+                + " of the series and cannot be undone: the frames as they were are not kept in memory (load the "
+                "series again to start over). Save separately makes a new motion corrected series next to the "
+                "original (Revert changes removes it). Save the scene to keep the result.")
         choice = hardenDialog("Harden transforms", text, HARDEN_GRIDS, spacing,
                               [("Overwrite", registration.OVERWRITE), ("Save separately", registration.SAVE_SEPARATELY)],
                               slicer.util.mainWindow())
@@ -2033,11 +2177,14 @@ class DynamicPETMotionCorrectionWidget(ScriptedLoadableModuleWidget, VTKObservat
             result["image"] = None
         self.results, self.resultsSettings, self.undo, self.hardened = results, settings, undo, True
         if choice["action"] == registration.OVERWRITE:
+            self.undo = None          # Overwrite cannot be undone: the frames as they were are dropped (memory)
+        if choice["action"] == registration.OVERWRITE:
             self.onOpen()             # the views show the overwritten frames
         elif self.session is not None:
             self.session.setResults(results, mc.showsMotionRows(settings["method"]), hardened=True)
         self._updateButtons()
-        method = mc.methodText(settings["method"], settings["twoPass"], settings["secondMethod"])
+        method = mc.methodText(settings["method"], settings["twoPass"], settings["secondMethod"],
+                               settings.get("engine", mc.DEFAULT_ENGINE))
         voxels = ("original voxels" if grid is None else
                   f"resampled to {', '.join(f'{v:g}' for v in choice['spacing'])} mm, {choice['interpolation'].lower()}")
         self.resultLabel.text = (f"{method} to {referenceText}: {mc.summaryText([r['status'] for r in results])}."
@@ -2208,6 +2355,13 @@ class DynamicPETMotionCorrectionTest(ScriptedLoadableModuleTest):
         moved = numpy_support.vtk_to_numpy(image.GetPointData().GetScalars()).reshape(image.GetDimensions()[::-1])
         before = np.abs(self.phantom() - np.roll(self.phantom(), self.SHIFT_VOXELS, axis=2)).mean()
         self.assertLess(np.abs(moved - corrected).mean(), 0.5 * before)
+
+        # the default engine is the iterative one; BRAINSFit finds the same motion
+        self.assertEqual(settings["engine"], mc.ENGINE_ITERATIVE)
+        brainsfit = logic.registerFrames(sequence, reference, 0, dict(settings, engine=mc.ENGINE_BRAINSFIT))
+        self.assertEqual([r["status"] for r in brainsfit], statuses)
+        self.assertAlmostEqual(brainsfit[3]["shift"][0], expected, delta=1.5)
+        self.assertLess(max(abs(brainsfit[3]["shift"][1]), abs(brainsfit[3]["shift"][2])), 1.5)
 
         # a motion limit below the shift rejects the moved frame
         settings["maxMotionMm"] = 2.0

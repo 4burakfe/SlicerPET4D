@@ -1,7 +1,7 @@
 """Multi-resolution rigid / affine registration with an iterative B-spline stage (numpy + scipy + SimpleITK; no Slicer
 scene). Copied from EasyRegLib/sitkreg.py of the SlicerRadioembolizationDosimetry extension (EasyReg, same author, MIT);
-used by Dynamic PET to CT/MR Registration and the Neuro normalization as the "iterative" engine. Keep the two copies in
-step when the engine changes.
+used by Dynamic PET to CT/MR Registration, Motion Correction and the Neuro normalization as the "iterative" engine.
+Keep the two copies in step when the engine changes (this copy adds register(coarsestMm=...)).
 
 Pipeline (register()):
   1. Both images are brought onto an (almost) isotropic working grid with the final resolution chosen by the user
@@ -832,7 +832,7 @@ def register(fixed, moving, initialMatrix=None, transformType=RIGID, finalSpacin
              quality=DEFAULT_QUALITY, fixedMask=None, initialization=INIT_CURRENT,
              searchRangeMm=DEFAULT_SEARCH_RANGE_MM, progress=None, isCancelled=None, deformable=False,
              gridSpacingMm=DEFAULT_GRID_SPACING_MM, passes=DEFAULT_DEFORMABLE_PASSES, fieldGeometry=None,
-             deformableIterations=DEFORMABLE_ITERATIONS):
+             deformableIterations=DEFORMABLE_ITERATIONS, coarsestMm=COARSEST_SPACING_MM):
     """
     Register moving (ImageInput, native coordinates) to fixed (ImageInput). fixedMask: (bool [k, j, i], ijkToWorld)
     restricting the comparison, or None. initialMatrix: current moving-to-world matrix (identity if None).
@@ -840,6 +840,8 @@ def register(fixed, moving, initialMatrix=None, transformType=RIGID, finalSpacin
     deformable: after the linear stage (transformType), iterative B-spline passes (control points gridSpacingMm apart
     in the last pass, at most deformableIterations optimiser iterations per pass and level); fieldGeometry: (shape
     [k, j, i], ijkToWorld) of the image the displacement field must cover (default: the fixed image given).
+    coarsestMm: voxel size of the first pyramid level (smaller for images that are already close, e.g. the frames of
+    one dynamic acquisition in Motion Correction).
 
     Returns a dict: matrix (moving-to-world RAS, to set on the transform), initialMatrix (after the starting
     position), refined (False: the result did not improve the match and the starting position is returned),
@@ -902,7 +904,7 @@ def register(fixed, moving, initialMatrix=None, transformType=RIGID, finalSpacin
 
     initialMetric = evaluateMetric(fixedImage, movingImage, matrix0, transformType, centreLps, voxelCount, maskImage)
 
-    factors = pyramid(spacing, fixedWorking.shape)
+    factors = pyramid(spacing, fixedWorking.shape, coarsestMm)
     levels = [spacing * f for f in factors]
     matrix, stop = runStage(fixedImage, movingImage, matrix0, RIGID, centreLps, spacing, factors, voxelCount,
                             samples, maskImage, report, isCancelled, "Rigid: ")

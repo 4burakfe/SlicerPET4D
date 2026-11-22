@@ -319,3 +319,54 @@ def test_read_curve_csv_with_decimal_commas():
     np.testing.assert_allclose(times, [0.0, 0.5, 1.0])
     with pytest.raises(ValueError):
         kin.readCurveCsv("just one line")
+
+
+def test_srtm2(setting):
+    frames, starts, ends, _ = setting
+    # the reference and target of test_reference_methods: k2' 0.15, R1 1.2, BPnd 2 (k2 = 0.18)
+    t, reference = simulate(K1=0.1, k2=0.15)
+    _, target = simulate(K1=0.12, k2=0.06)
+    ref = kin.FrameInput(frames, frameMeans(t, reference, starts, ends))
+    tac = frameMeans(t, target, starts, ends)
+    with pytest.raises(ValueError):
+        kin.fit("SRTM2", frames, tac, reference=ref)
+    result = kin.fit("SRTM2", frames, tac, reference=ref, options={"k2ref": 0.15})
+    close(result["values"]["BPnd"], 2.0, 0.03)
+    close(result["values"]["R1"], 1.2, 0.03)
+    close(result["values"]["k2"], 0.18, 0.03)
+    assert result["values"]["k2'"] == 0.15
+    assert result["metrics"]["R2"] > 0.999 and not result["warnings"]
+    data = np.column_stack([tac, ref.frameMeans(), 2 * tac])
+    maps = kin.parametricMaps("SRTM2", frames, data, reference=ref, options={"k2ref": 0.15})
+    close(float(maps["BPnd"][0]), 2.0, 0.08)
+    assert abs(float(maps["BPnd"][1])) < 0.05
+    close(float(maps["R1"][2]), 2.4, 0.08)
+    # k2' from SRTM fits: the good ones only (weighted median)
+    srtm = kin.fit("SRTM", frames, tac, reference=ref)
+    bad = {"model": "SRTM", "values": {"k2'": 0.001, "BPnd": 100.0}, "metrics": {"R2": 0.95},
+           "warnings": ["at a bound: BPnd"]}
+    poor = {"model": "SRTM", "values": {"k2'": 0.9, "BPnd": 1.0}, "metrics": {"R2": 0.3}, "warnings": []}
+    close(kin.srtm2K2ref([srtm, bad, poor, srtm]), 0.15, 0.05)
+    assert kin.srtm2K2ref([bad, poor]) is None
+
+
+def test_srtm2_is_stable_with_noise(setting):
+    """A slow target and a noisy reference with spill-in from grey matter (a small white matter reference): the
+    SRTM fits scatter in k2' and BPnd; SRTM2 with one k2' scatters much less."""
+    frames, starts, ends, _ = setting
+    t, reference = simulate(K1=0.05, k2=0.15)
+    _, grey = simulate(K1=0.12, k2=0.03)
+    refMeans = frameMeans(t, 0.75 * reference + 0.25 * grey, starts, ends)
+    _, target = simulate(K1=0.12, k2=0.012)
+    tac = frameMeans(t, target, starts, ends)
+    rng = np.random.default_rng(3)
+    srtm, srtm2, k2refs = [], [], []
+    for _ in range(10):
+        ref = kin.FrameInput(frames, refMeans * (1 + 0.1 * rng.standard_normal(refMeans.size)))
+        noisy = tac * (1 + 0.04 * rng.standard_normal(tac.size))
+        result = kin.fit("SRTM", frames, noisy, reference=ref)
+        srtm.append(result["values"]["BPnd"])
+        k2refs.append(result["values"]["k2'"])
+        srtm2.append(kin.fit("SRTM2", frames, noisy, reference=ref, options={"k2ref": 0.15})["values"]["BPnd"])
+    assert max(k2refs) / min(k2refs) > 2.5             # SRTM: k2' of the same reference varies
+    assert np.std(srtm2) < 0.6 * np.std(srtm)
