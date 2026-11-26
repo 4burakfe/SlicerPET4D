@@ -708,6 +708,27 @@ def radiopharmaceuticalInfo(ds):
     return {key: value for key, value in (("Radiopharmaceutical", name), ("Radionuclide", nuclide)) if value}
 
 
+# Y-90 (radioembolisation): no meaningful SUV, loaded in Bq/ml. Half life 64.05 h (2.67 d).
+Y90_HALF_LIFE_S = 64.05 * 3600.0
+
+
+def isYttrium90(ds):
+    """Whether the series radionuclide is Y-90: the Radionuclide Code Sequence (code meaning, e.g.
+    "^90^Yttrium", "Y-90"), else the Radiopharmaceutical text (e.g. "Y90 microspheres"), else a half life
+    within 1% of 64.05 h."""
+    radio = _radiopharmaceutical(ds)
+    if radio is None:
+        return False
+    texts = [_codeMeaning(radio, "RadionuclideCodeSequence"), _codeMeaning(radio, "RadiopharmaceuticalCodeSequence"),
+             str(_value(radio, "Radiopharmaceutical", "") or ""), str(_value(radio, "Radionuclide", "") or "")]
+    for text in texts:
+        compact = "".join(ch for ch in text.upper() if ch.isalnum())
+        if "90Y" in compact or "Y90" in compact or "90YTTRIUM" in compact or "YTTRIUM90" in compact:
+            return True
+    halfLife = _float(_value(radio, "RadionuclideHalfLife"))
+    return bool(halfLife) and abs(halfLife - Y90_HALF_LIFE_S) <= 0.01 * Y90_HALF_LIFE_S
+
+
 def acquisitionInfo(datasets):
     """Series-level fields worth keeping with the volume, as {key: text}; empty ones are left out:
     study / series / scan start date-times, scanner (manufacturer, model, serial number, station), patient name and

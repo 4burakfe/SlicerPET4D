@@ -171,10 +171,14 @@ def _looksLikeCT(node):
 
 def iterativeOptions(form, gridMm=reg.DEFAULT_ITERATIVE_GRID_MM, linear=reg.DEFAULT_ITERATIVE_LINEAR,
                      deformable=reg.DEFAULT_ITERATIVE_DEFORMABLE, spacingMm=reg.DEFAULT_ITERATIVE_SPACING_MM,
-                     quality=reg.DEFAULT_ITERATIVE_QUALITY):
+                     quality=reg.DEFAULT_ITERATIVE_QUALITY, plainTitles=False, percentQuality=False):
     """The iterative engine's options in a form layout (also used by the Neuro normalization). Returns the widgets
-    for iterativeSettings()."""
+    for iterativeSettings(). plainTitles: the grid and resolution choices without their notes in brackets (e.g.
+    '20 mm'). percentQuality: the quality tooltip tells the fraction of each level's voxels (samplingMode percent)."""
     from DICOMGatedDynamicPETLib import sitkreg as SR
+
+    def plain(title):
+        return title.split(" (")[0] if plainTitles else title
     linearCombo = qt.QComboBox()
     for name in reg.ITERATIVE_LINEAR_TYPES:
         linearCombo.addItem(name, name)
@@ -189,25 +193,37 @@ def iterativeOptions(form, gridMm=reg.DEFAULT_ITERATIVE_GRID_MM, linear=reg.DEFA
     form.addRow(deformableCheck)
     gridCombo = qt.QComboBox()
     for title, mm in SR.GRID_SPACING_CHOICES:
-        gridCombo.addItem(title.replace("; liver", ""), mm)
+        gridCombo.addItem(plain(title.replace("; liver", "")), mm)
     index = gridCombo.findData(gridMm)
     gridCombo.setCurrentIndex(index if index >= 0 else 0)
     gridCombo.toolTip = "Control-point spacing of the last deformable pass: coarser is stiffer"
+    if plainTitles:
+        gridCombo.toolTip = ("Control-point spacing of the B-spline (deformable stage only): coarser is stiffer, "
+                             "finer follows local differences but can bend the image")
     form.addRow("Deformable grid:", gridCombo)
     spacingCombo = qt.QComboBox()
     for title, mm in SR.FINAL_SPACING_CHOICES:
-        spacingCombo.addItem(title, mm)
+        spacingCombo.addItem(plain(title), mm)
     index = spacingCombo.findData(spacingMm)
     spacingCombo.setCurrentIndex(index if index >= 0 else spacingCombo.findData(reg.DEFAULT_ITERATIVE_SPACING_MM))
     spacingCombo.toolTip = ("Resolution of the last level (the images are averaged down to it): 2 mm is plenty for "
                             "PET; finer takes longer")
+    if plainTitles:
+        spacingCombo.toolTip = ("Resolution of the last level of the rigid and affine stages; the B-spline levels are "
+                                "rounded to whole multiples of it. Finer takes longer")
     form.addRow("Final resolution:", spacingCombo)
     qualityCombo = qt.QComboBox()
     for name in SR.QUALITY_SAMPLES:
-        qualityCombo.addItem(name, name)
+        qualityCombo.addItem(f"{name} ({100 * SR.QUALITY_PERCENT[name]:g} %)" if percentQuality else name, name)
     index = qualityCombo.findData(quality)
     qualityCombo.setCurrentIndex(index if index >= 0 else qualityCombo.findData(reg.DEFAULT_ITERATIVE_QUALITY))
-    qualityCombo.toolTip = "Number of sample points of the metric per level"
+    if percentQuality:
+        qualityCombo.toolTip = ("Sample points of the metric, as a share of each level's voxels, in every stage "
+                                "(rigid, affine, B-spline): "
+                                + ", ".join(f"{name} {100 * value:g} %" for name, value in SR.QUALITY_PERCENT.items())
+                                + f" (at least {SR.MIN_LEVEL_SAMPLES} points, or all voxels)")
+    else:
+        qualityCombo.toolTip = "Number of sample points of the metric per level"
     form.addRow("Quality:", qualityCombo)
     gridCombo.enabled = deformable
     deformableCheck.connect("toggled(bool)", lambda on: setattr(gridCombo, "enabled", on))
@@ -351,7 +367,7 @@ class DynamicPETRegistrationLogic(ScriptedLoadableModuleLogic):
                      f"{', '.join(f'{v:.3g}' for v in spacing)} mm ({dims[0]} x {dims[1]} x {dims[2]})")
         return working
 
-    def registerIterative(self, fixed, moving, settings, progress=None):
+    def registerIterative(self, fixed, moving, settings, progress=None, onIteration=None):
         """The iterative multi-resolution engine (sitkreg): moving (not under a transform) registered to fixed with a
         rigid / affine stage, then B-spline passes coarse to fine, on a working grid of a few mm (little memory).
         Returns the same dict as register(): "linear" is the linear matrix, "bspline" a hidden grid transform node with
@@ -391,7 +407,29 @@ class DynamicPETRegistrationLogic(ScriptedLoadableModuleLogic):
                                  reg.iterativeInitialization(get("initialization")), progress=report,
                                  isCancelled=lambda: state["cancelled"], deformable=deformable,
                                  gridSpacingMm=float(get("iterativeGridMm")),
-                                 fieldGeometry=(fieldShape, fixedMatrix) if deformable else None)
+                                 fieldGeometry=(fieldShape, fixedMatrix) if deformable else None,
+                                 # optional (the Neuro normalization): number of B-spline passes, whether the
+                                 # first one starts on a coarser level, L-BFGS-B iterations and corrections, image
+                                 # sizes of the levels (mm); the
+                                 # defaults of sitkreg otherwise
+                                 passes=int(settings.get("iterativePasses", SR.DEFAULT_DEFORMABLE_PASSES)),
+                                 deformableCoarse=bool(settings.get("iterativeDeformableCoarse", True)),
+                                 deformableIterations=int(settings.get("iterativeDeformableIterations",
+                                                                       SR.DEFORMABLE_ITERATIONS)),
+                                 deformableCorrections=int(settings.get("iterativeDeformableCorrections",
+                                                                        SR.DEFORMABLE_CORRECTIONS)),
+                                 deformableLevelsMm=settings.get("iterativeDeformableLevelsMm"),
+                                 # quality as samples per level (default) or a fraction of each level's voxels
+                                 samplingMode=settings.get("iterativeSampling", SR.SAMPLING_COUNT),
+                                 # onIteration(info) at every optimiser iteration (regprogress.RegistrationProgress)
+                                 onIteration=onIteration,
+                                 # control points scaled with the images of the deformable levels (optional)
+                                 deformableGridScaling=bool(settings.get("iterativeDeformableGridScaling", False)),
+                                 # False: the B-spline may fold (no bound, no pass dropped), as BRAINSFit
+                                 deformableFoldGuard=bool(settings.get("iterativeFoldGuard", True)),
+                                 # bound of each control point's shift, fraction of the grid (with the fold guard)
+                                 deformableMaxShift=float(settings.get("iterativeDeformableMaxShift",
+                                                                       SR.MAX_CONTROL_POINT_SHIFT)))
         except SR.RegistrationCancelled:
             result["stopped"] = True
             return result
@@ -411,7 +449,7 @@ class DynamicPETRegistrationLogic(ScriptedLoadableModuleLogic):
                      f"in {output['seconds']:.0f} s: " + " ".join(result["notes"]))
         return result
 
-    def register(self, fixed, petSource, settings, progress=None):
+    def register(self, fixed, petSource, settings, progress=None, onIteration=None):
         """Register petSource (a PET volume, not under a transform) to fixed (CT/MR) in the settings' steps. Every
         step starts where the previous ended: the linear steps are chained by moving the PET's geometry (lossless),
         and a B-spline step registers the PET as the linear steps left it. progress(index, total, text) returns
@@ -420,7 +458,7 @@ class DynamicPETRegistrationLogic(ScriptedLoadableModuleLogic):
         B-spline, or None), "center" (centre of the PET, mm), "stopped"}. With settings["engine"] ENGINE_ITERATIVE the
         iterative engine runs instead (registerIterative)."""
         if settings.get("engine") == reg.ENGINE_ITERATIVE:
-            return self.registerIterative(fixed, petSource, settings, progress)
+            return self.registerIterative(fixed, petSource, settings, progress, onIteration)
         steps = reg.validateSteps(settings["steps"])
         if fixed.GetParentTransformNode() is not None:
             raise ValueError(f"The CT/MR '{fixed.GetName()}' is under a transform. Harden or remove it first.")

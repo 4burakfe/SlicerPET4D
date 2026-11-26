@@ -226,6 +226,36 @@ def test_radiopharmaceutical_codes():
     assert ps.radiopharmaceuticalInfo(Dataset()) == {}
 
 
+def test_yttrium90():
+    from pydicom.dataset import Dataset
+
+    def series(meaning=None, value=None, text=None, halfLife=None):
+        radio = Dataset()
+        if meaning or value:
+            code = Dataset()
+            if meaning:
+                code.CodeMeaning = meaning
+            if value:
+                code.CodeValue = value
+            radio.RadionuclideCodeSequence = [code]
+        if text:
+            radio.Radiopharmaceutical = text
+        if halfLife:
+            radio.RadionuclideHalfLife = str(halfLife)
+        ds = Dataset()
+        ds.RadiopharmaceuticalInformationSequence = [radio]
+        return ds
+
+    assert ps.isYttrium90(series(meaning="^90^Yttrium"))
+    assert ps.isYttrium90(series(meaning="Y-90"))
+    assert ps.isYttrium90(series(text="Y90 SIR-Spheres"))
+    assert ps.isYttrium90(series(halfLife=230400))
+    assert not ps.isYttrium90(series(meaning="^18^Fluorine", halfLife=6586.2))
+    assert not ps.isYttrium90(series(meaning="^177^Lutetium", halfLife=574300))
+    assert not ps.isYttrium90(series(meaning="^89^Zirconium", halfLife=282276))
+    assert not ps.isYttrium90(Dataset())
+
+
 def _drop(datasets, frame=None, slices=()):
     """Datasets without the images of the given frame (0-based, all of it when slices is empty) / slices."""
     nSlices = int(datasets[0].NumberOfSlices)

@@ -16,7 +16,8 @@ Reference Time / acquisition time (dynamic), else repeated slice positions, and 
 rescale slope. The DICOM work is done in DICOMGatedDynamicPETLib/petseries.py (no Slicer dependency).
 
 Loadables (one series gives SUV and Bq/ml, the DICOM browser selects the first). The SUV method (SUVbw,
-SUVlbm, SUVbsa) and which units come first are set in the Gated / Dynamic PET Settings module; by default:
+SUVlbm, SUVbsa) and which units come first are set in the Gated / Dynamic PET Settings module (a Y-90 series,
+radioembolisation, always offers Bq/ml first); by default:
     gated     "<series> gated SUVbw" (1.05), "<series> gated Bq/ml" (1.04)
     dynamic   "<series> dynamic Bq/ml" (1.05), "<series> dynamic SUVbw" (1.04)   activity first, for kinetics
     static    "<series> SUVbw" (1.05), "<series> Bq/ml" (1.04)
@@ -151,7 +152,9 @@ class DICOMGatedDynamicPETPluginClass(DICOMPlugin):
             method, suvScale, suvProblems = "bw", suv["suvScale"], []
         suvUnits = petseries.SUV_METHODS[method]
         available = {suvUnits: suvScale is not None, petseries.UNITS_ACTIVITY: suv["activityScale"] is not None}
-        order = (suvUnits, petseries.UNITS_ACTIVITY) if petsettings.preferredUnits(kind) == petsettings.SUV \
+        yttrium90 = petseries.isYttrium90(header)    # radioembolisation: Bq/ml first whatever the setting
+        order = (suvUnits, petseries.UNITS_ACTIVITY) \
+            if petsettings.preferredUnits(kind) == petsettings.SUV and not yttrium90 \
             else (petseries.UNITS_ACTIVITY, suvUnits)
 
         loadables = []
@@ -160,6 +163,8 @@ class DICOMGatedDynamicPETPluginClass(DICOMPlugin):
             if not available[units]:
                 continue
             tooltip = f"{title} ({countText}{len(files)} images) in {units}"
+            if yttrium90 and units == petseries.UNITS_ACTIVITY:
+                tooltip += "\nY-90: loaded in Bq/ml (SUV is not meaningful for radioembolisation)"
             if units == petseries.UNITS_ACTIVITY and not available[suvUnits] and suvProblems:
                 tooltip += "\nSUV not available: " + ", ".join(suvProblems)
             if units == suvUnits and suvNote:
