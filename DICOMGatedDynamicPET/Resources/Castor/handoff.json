@@ -1,0 +1,39 @@
+{
+  "castorHandoff": 1,
+  "program": "PET4D",
+  "logo": "../Images/logo.png",
+  "apps": [
+    {
+      "id": "pet4d.review",
+      "title": "Dynamic / gated PET review",
+      "module": "DynamicPETEditor",
+      "priority": 35,
+      "roles": [
+        {
+          "role": "image",
+          "required": true,
+          "match": {
+            "modality": [
+              "PT"
+            ],
+            "kind": [
+              "pet-dynamic",
+              "pet-gated"
+            ]
+          }
+        },
+        {
+          "role": "anatomy",
+          "match": {
+            "modality": [
+              "CT",
+              "MR"
+            ],
+            "notText": "scout|topogram|localizer|surview|\\bdose\\b|report|rapor|screen"
+          }
+        }
+      ],
+      "handoff": "castorHandoff"
+    }
+  ]
+}

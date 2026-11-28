@@ -2592,6 +2592,19 @@ class DynamicPETEditorWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.removeObservers()
         ScriptedLoadableModuleWidget.cleanup(self)
 
+    # --- Castor DICOM Browser handoff ----------------------------------------------------------------------
+    # Optional: only Castor calls it (see Resources/Castor/handoff.json), after loading series for this module;
+    # nodesByRole maps the roles of handoff.json to the loaded nodes. Without Castor nothing changes here.
+    def castorHandoff(self, nodesByRole):
+        """The dynamic / gated series Castor loaded ('image', its sequence) and the CT / MR for fusion ('anatomy')."""
+        sequences = [n for n in nodesByRole.get("image") or [] if n.IsA("vtkMRMLSequenceNode")]
+        if sequences:
+            self.sequenceSelector.setCurrentNode(sequences[0])
+        anatomy = [n for n in nodesByRole.get("anatomy") or []
+                   if n.IsA("vtkMRMLScalarVolumeNode") and not n.IsA("vtkMRMLLabelMapVolumeNode")]
+        if anatomy and hasattr(self, "fusionSelector"):
+            self.fusionSelector.setCurrentNode(anatomy[0])
+
     def selectDynamicSequence(self):
         """Pick the most recent sequence loaded as dynamic PET."""
         nodes = slicer.util.getNodesByClass("vtkMRMLSequenceNode")
