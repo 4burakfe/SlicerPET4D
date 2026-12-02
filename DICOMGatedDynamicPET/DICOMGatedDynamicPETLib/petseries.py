@@ -41,6 +41,7 @@ import datetime
 import json
 import math
 import os
+import re
 
 import numpy as np
 
@@ -710,23 +711,81 @@ def radiopharmaceuticalInfo(ds):
 
 # Y-90 (radioembolisation): no meaningful SUV, loaded in Bq/ml. Half life 64.05 h (2.67 d).
 Y90_HALF_LIFE_S = 64.05 * 3600.0
+# Y-90 PET images the 0.003 % internal pair production branch: its positron fraction is ~3.2e-5 (scanners
+# store 3.2e-5 to 3.4e-5). Every PET nuclide in clinical use is above 0.1 (Zr-89 0.23, I-124 0.23, Cu-64 0.18).
+Y90_MAX_POSITRON_FRACTION = 1e-3
+# Radionuclide Code Sequence code value of Y-90 (SNOMED RT, CodingSchemeDesignator SRT, as GE writes it).
+Y90_CODE_VALUES = {"C-162A7"}
+# Y-90 in free text (protocol / series / study description): "Y90", "Y-90", "90Y", "Yttrium-90" as a word
+Y90_DESCRIPTION = re.compile(r"(?<![0-9A-Z])(Y(TTRIUM)?[-_ ]?90|90[-_ ]?Y(TTRIUM)?)(?![0-9A-Z])", re.IGNORECASE)
+
+
+def _isY90Text(text):
+    """"^90^Yttrium", "Y-90", "90Y", "Yttrium-90", "Y90 SIR-Spheres", ... (case, ^ - _ spaces ignored)."""
+    compact = "".join(ch for ch in str(text or "").upper() if ch.isalnum())
+    return any(key in compact for key in ("90Y", "Y90", "90YTTRIUM", "YTTRIUM90"))
+
+
+def yttrium90Evidence(ds):
+    """Why the series radionuclide is Y-90, as a short text; "" when it is not (or nothing says so).
+    Checked in order:
+      1. Radionuclide Code Sequence (0054,0300) code value (SRT C-162A7)
+      2. its code meaning ("^90^Yttrium", "Y-90"), the Radiopharmaceutical Code Sequence, the
+         Radiopharmaceutical (0018,0031) / Radionuclide (0018,0030) texts (e.g. "Y90 SIR-Spheres")
+      3. GE's own radionuclide name (GEMS_PETD_01 (0009,xx3E), e.g. "90Y")
+      4. Radionuclide Half Life within 1 % of 64.05 h (GE writes 230400 s = 64.0 h)
+      5. half life within 5 % together with a positron fraction below 1e-3 (only Y-90's pair production)
+      6. only when the header names no radionuclide at all (no code, text or half life): "Y90" / "Y-90" in the
+         protocol, series or study description (e.g. GE protocol "2.7 Y90 PET CT")
+    A series whose radionuclide is named as something else is never Y-90 by its description."""
+    radio = _radiopharmaceutical(ds)
+    nuclideKnown = False
+    if radio is not None:
+        for keyword in ("RadionuclideCodeSequence", "RadiopharmaceuticalCodeSequence"):
+            for item in (_value(radio, keyword) or []):
+                value = str(_value(item, "CodeValue", "") or "").strip().upper()
+                if keyword == "RadionuclideCodeSequence" and value:
+                    nuclideKnown = True
+                    if value in Y90_CODE_VALUES:
+                        return f"Radionuclide code {value}"
+        texts = [("Radionuclide code meaning", _codeMeaning(radio, "RadionuclideCodeSequence")),
+                 ("Radiopharmaceutical code meaning", _codeMeaning(radio, "RadiopharmaceuticalCodeSequence")),
+                 ("Radiopharmaceutical", str(_value(radio, "Radiopharmaceutical", "") or "")),
+                 ("Radionuclide", str(_value(radio, "Radionuclide", "") or ""))]
+        for source, text in texts:
+            if _isY90Text(text):
+                return f"{source} '{text.strip()}'"
+        if texts[0][1].strip() or texts[3][1].strip():
+            nuclideKnown = True
+    geNuclide = privateValue(ds, 0x0009, GE_PET_CREATOR, 0x3E)
+    if geNuclide is not None:
+        if isinstance(geNuclide, bytes):
+            geNuclide = geNuclide.decode("latin-1", "replace")
+        if _isY90Text(geNuclide):
+            return f"GE radionuclide '{str(geNuclide).strip()}'"
+        if str(geNuclide).strip():
+            nuclideKnown = True
+    if radio is not None:
+        halfLife = _float(_value(radio, "RadionuclideHalfLife"))
+        positrons = _float(_value(radio, "RadionuclidePositronFraction"))
+        if halfLife:
+            nuclideKnown = True
+            off = abs(halfLife - Y90_HALF_LIFE_S) / Y90_HALF_LIFE_S
+            if off <= 0.01:
+                return f"half life {halfLife:g} s"
+            if off <= 0.05 and positrons is not None and 0.0 < positrons < Y90_MAX_POSITRON_FRACTION:
+                return f"half life {halfLife:g} s, positron fraction {positrons:g}"
+    if not nuclideKnown:
+        for keyword in ("ProtocolName", "SeriesDescription", "StudyDescription"):
+            text = str(_value(ds, keyword, "") or "")
+            if Y90_DESCRIPTION.search(text):
+                return f"{keyword} '{text.strip()}'"
+    return ""
 
 
 def isYttrium90(ds):
-    """Whether the series radionuclide is Y-90: the Radionuclide Code Sequence (code meaning, e.g.
-    "^90^Yttrium", "Y-90"), else the Radiopharmaceutical text (e.g. "Y90 microspheres"), else a half life
-    within 1% of 64.05 h."""
-    radio = _radiopharmaceutical(ds)
-    if radio is None:
-        return False
-    texts = [_codeMeaning(radio, "RadionuclideCodeSequence"), _codeMeaning(radio, "RadiopharmaceuticalCodeSequence"),
-             str(_value(radio, "Radiopharmaceutical", "") or ""), str(_value(radio, "Radionuclide", "") or "")]
-    for text in texts:
-        compact = "".join(ch for ch in text.upper() if ch.isalnum())
-        if "90Y" in compact or "Y90" in compact or "90YTTRIUM" in compact or "YTTRIUM90" in compact:
-            return True
-    halfLife = _float(_value(radio, "RadionuclideHalfLife"))
-    return bool(halfLife) and abs(halfLife - Y90_HALF_LIFE_S) <= 0.01 * Y90_HALF_LIFE_S
+    """Whether the series radionuclide is Y-90 (see yttrium90Evidence)."""
+    return bool(yttrium90Evidence(ds))
 
 
 def acquisitionInfo(datasets):

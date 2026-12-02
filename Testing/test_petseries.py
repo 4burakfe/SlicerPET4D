@@ -256,6 +256,80 @@ def test_yttrium90():
     assert not ps.isYttrium90(Dataset())
 
 
+def _geDiscoveryIQY90():
+    """Header of a GE Discovery IQ Y-90 PET (radioembolisation, static, Units BQML): the radionuclide fields as
+    the scanner writes them (no patient data)."""
+    from pydicom.dataset import Dataset
+    ds = Dataset()
+    ds.Modality, ds.SeriesType, ds.Units, ds.DecayCorrection = "PT", ["STATIC", "IMAGE"], "BQML", "START"
+    ds.Manufacturer, ds.ManufacturerModelName = "GE MEDICAL SYSTEMS", "Discovery IQ"
+    ds.ProtocolName, ds.SeriesDescription = "2.7 Y90 PET CT", "PET AC QCLEAR 1500"
+    ds.StudyDescription = "RADYONUKLID TEDAVI, INTRAARTERIYAL,Y-90 MIKROKURE"
+    ds.StudyDate = ds.SeriesDate = ds.AcquisitionDate = "20261201"
+    ds.StudyTime, ds.SeriesTime, ds.AcquisitionTime = "164430", "164737", "164737"
+    ds.PatientWeight, ds.ActualFrameDuration, ds.NumberOfSlices = "70", "1050000", 83
+    ds.add_new(0x00090010, "LO", "GEMS_PETD_01")
+    ds.add_new(0x0009103E, "SH", "90Y")
+    ds.add_new(0x0009103F, "FL", 230400.0)
+    ds.add_new(0x00091040, "FL", 3.4e-05)
+    code = Dataset()
+    code.CodeValue, code.CodingSchemeDesignator, code.CodeMeaning = "C-162A7", "SRT", "^90^Yttrium"
+    radio = Dataset()
+    radio.RadiopharmaceuticalStartTime = "103100.00"
+    radio.RadiopharmaceuticalStartDateTime = "20261201103100.00"
+    radio.RadionuclideTotalDose = "1331759616"
+    radio.RadionuclideHalfLife = "230400"
+    radio.RadionuclidePositronFraction = "3.40000006e-05"
+    radio.RadionuclideCodeSequence = [code]
+    radio.RadiopharmaceuticalCodeSequence = [Dataset()]       # GE writes one empty item
+    ds.RadiopharmaceuticalInformationSequence = [radio]
+    return ds
+
+
+def test_yttrium90_ge_discovery_iq():
+    """Every Y-90 marker of the GE Discovery IQ header is enough on its own."""
+    from pydicom.dataset import Dataset
+    ds = _geDiscoveryIQY90()
+    assert ps.isYttrium90(ds)
+    assert ps.yttrium90Evidence(ds) == "Radionuclide code C-162A7"
+    radio = ds.RadiopharmaceuticalInformationSequence[0]
+
+    radio.RadionuclideCodeSequence[0].CodeValue = "X-0000"          # caret notation of the code meaning
+    assert ps.yttrium90Evidence(ds).startswith("Radionuclide code meaning '^90^Yttrium'")
+    del radio.RadionuclideCodeSequence                               # GE private radionuclide name
+    assert ps.yttrium90Evidence(ds) == "GE radionuclide '90Y'"
+    del ds[0x0009103E]                                               # half life 64.0 h
+    assert ps.yttrium90Evidence(ds) == "half life 230400 s"
+    radio.RadionuclideHalfLife = "223000"                            # 3.3 % off, with the positron fraction
+    assert ps.yttrium90Evidence(ds).startswith("half life 223000 s, positron fraction")
+    radio.RadionuclidePositronFraction = "0.967"                     # 3.3 % off, a real positron emitter: no
+    assert not ps.isYttrium90(ds)
+    del radio.RadionuclideHalfLife, radio.RadionuclidePositronFraction   # nothing named: the protocol
+    assert ps.yttrium90Evidence(ds) == "ProtocolName '2.7 Y90 PET CT'"
+    ds.ProtocolName = "WB"                                           # ... or the study description
+    assert ps.yttrium90Evidence(ds).startswith("StudyDescription")
+
+    # a series whose radionuclide is named as something else is never Y-90 by its description
+    fdg = _geDiscoveryIQY90()
+    radio = fdg.RadiopharmaceuticalInformationSequence[0]
+    radio.RadionuclideCodeSequence[0].CodeValue = "C-111A1"
+    radio.RadionuclideCodeSequence[0].CodeMeaning = "^18^Fluorine"
+    radio.RadionuclideHalfLife, radio.RadionuclidePositronFraction = "6586.2", "0.9673"
+    fdg[0x0009103E].value = "18F"
+    assert not ps.isYttrium90(fdg)
+    # words that only contain the digits are not Y-90
+    plain = Dataset()
+    plain.StudyDescription = "PATIENT 90 YEARS, FOLLOW-UP 190Y"
+    assert not ps.isYttrium90(plain)
+
+
+def test_yttrium90_ge_discovery_iq_activity():
+    """The Y-90 header still gives the Bq/ml scale (Units BQML) and the dose decayed with its own half life."""
+    suv = ps.suvInfo([_geDiscoveryIQY90()])
+    assert suv["activityScale"] == 1.0
+    assert suv["HalfLifeS"] == 230400.0
+
+
 def _drop(datasets, frame=None, slices=()):
     """Datasets without the images of the given frame (0-based, all of it when slices is empty) / slices."""
     nSlices = int(datasets[0].NumberOfSlices)
