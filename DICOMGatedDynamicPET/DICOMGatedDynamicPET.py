@@ -58,6 +58,26 @@ if globals().get("__file__") and _MODULE_DIR not in sys.path:
     sys.path.insert(0, _MODULE_DIR)
 
 from DICOMGatedDynamicPETLib import bidspet, petseries  # noqa: E402
+
+
+def _otherCopyWarning():
+    """A text when DICOMGatedDynamicPETLib was imported from another folder than this module's: an older copy of
+    the extension (e.g. the pre-PET4D "SlicerDICOMGatedDynamicPET" folder) left on the module paths shadows
+    this one, so its loader (without Y-90 detection, for one) is what runs. None when the copies match."""
+    try:
+        libDir = os.path.dirname(os.path.dirname(os.path.abspath(petseries.__file__)))
+        if os.path.normcase(os.path.normpath(libDir)) != os.path.normcase(os.path.normpath(_MODULE_DIR)):
+            return (f"PET4D: DICOMGatedDynamicPETLib is loaded from {libDir}, not from {_MODULE_DIR}. Remove the "
+                    "other copy of the extension (e.g. an old SlicerDICOMGatedDynamicPET folder) from the "
+                    "module paths and restart Slicer.")
+    except Exception:
+        pass
+    return None
+
+
+_OTHER_COPY = _otherCopyWarning()
+if _OTHER_COPY:
+    logging.warning(_OTHER_COPY)
 from DICOMGatedDynamicPETLib import settings as petsettings  # noqa: E402
 
 UNIT_CODES = {petseries.UNITS_ACTIVITY: ("Bq/ml", "UCUM", "Becquerels/milliliter"),
@@ -152,7 +172,7 @@ class DICOMGatedDynamicPETPluginClass(DICOMPlugin):
             method, suvScale, suvProblems = "bw", suv["suvScale"], []
         suvUnits = petseries.SUV_METHODS[method]
         available = {suvUnits: suvScale is not None, petseries.UNITS_ACTIVITY: suv["activityScale"] is not None}
-        yttrium90 = petseries.isYttrium90(header)    # radioembolisation: Bq/ml first whatever the setting
+        yttrium90 = petseries.yttrium90Evidence(header)    # radioembolisation: Bq/ml first whatever the setting
         order = (suvUnits, petseries.UNITS_ACTIVITY) \
             if petsettings.preferredUnits(kind) == petsettings.SUV and not yttrium90 \
             else (petseries.UNITS_ACTIVITY, suvUnits)
@@ -164,7 +184,7 @@ class DICOMGatedDynamicPETPluginClass(DICOMPlugin):
                 continue
             tooltip = f"{title} ({countText}{len(files)} images) in {units}"
             if yttrium90 and units == petseries.UNITS_ACTIVITY:
-                tooltip += "\nY-90: loaded in Bq/ml (SUV is not meaningful for radioembolisation)"
+                tooltip += f"\nY-90 ({yttrium90}): loaded in Bq/ml (SUV is not meaningful for radioembolisation)"
             if units == petseries.UNITS_ACTIVITY and not available[suvUnits] and suvProblems:
                 tooltip += "\nSUV not available: " + ", ".join(suvProblems)
             if units == suvUnits and suvNote:
@@ -178,6 +198,8 @@ class DICOMGatedDynamicPETPluginClass(DICOMPlugin):
             missing = petseries.missingImagesWarning(header, kind, len(files))
             if missing:
                 warnings.append(missing)
+            if _OTHER_COPY:
+                warnings.append(_OTHER_COPY)
             warnings += suv.get("notes") or []
             if suvNote:
                 warnings.append(suvNote)
